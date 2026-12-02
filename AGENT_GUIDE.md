@@ -334,6 +334,25 @@ created in a temp dir so the stock script's `docker` check passes.
 Tests: `tests/test_b2_manual_backup.py` (script stubbed; real
 backup+restore against a local rclone remote in `~/workspace/b2-verify.py`).
 
+### Auto keep-alive urgency rule (accounts expiring within 12h)
+
+The background keep-alive daemon (`_keepalive_loop`, every 15 min)
+calls `run_keepalive_all(force=False)`. An account is normally renewed
+only if it was never kept alive, or its last keep-alive is over 6h old
+and it is expiring within 36h / untested / unhealthy. **Urgency rule:**
+an account with `expires_at` within 12h (43200 s) is URGENT and is
+renewed on EVERY rotation, ignoring the 6h cooldown, until a renewal
+pushes its expiry past 12h — otherwise an account kept alive recently
+but expiring soon could expire before its next turn. Only enabled
+accounts. Urgent renewals are logged as `[Auto keepalive] Account X
+expiring within 12h — urgent keep-alive`, marked `"urgent": true` on
+the refreshed entry, and counted as `urgent_count` in the run summary.
+The admin hint under the Accounts card says accounts expiring within
+12 hours are renewed on every rotation. The loop interval is unchanged
+(15 min); there is no alerting. Tests:
+`tests/test_keepalive_urgency.py` (`run_keepalive_all` with the probe
+stubbed: urgent+recent is renewed, healthy+recent is skipped).
+
 ## 11. Known bugs and workarounds (as of 2026-11-27)
 
 Do not re-discover these. If you hit one, use the workaround and,

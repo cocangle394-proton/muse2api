@@ -3100,7 +3100,14 @@ def _probe_account_sync(aid: str, check_quota: bool = False) -> dict:
 
 
 async def run_keepalive_all(force: bool = False) -> dict:
-    """Run account keepalive: with force=True, force-refresh all enabled accounts; otherwise refresh expiring/unchecked accounts and keep the VM warm."""
+    """Run account keepalive: with force=True, force-refresh all enabled accounts; otherwise refresh expiring/unchecked accounts and keep the VM warm.
+
+    Urgency rule: an account whose session expires within 12h is URGENT
+    and is renewed on EVERY rotation, ignoring the 6h last_keepalive
+    cooldown, until a renewal pushes its expiry past 12h. Without this,
+    an account kept alive recently but expiring within 12h would be
+    skipped and could expire before its next turn.
+    """
     async with KEEPALIVE_LOCK:
         now = int(time.time())
         KEEPALIVE_STATE["running"] = True
@@ -3116,10 +3123,12 @@ async def run_keepalive_all(force: bool = False) -> dict:
                 label = a.get("label", aid)
                 exp_at = a.get("expires_at")
                 last_ka = a.get("last_keepalive") or 0
+                urgent = bool(exp_at) and (exp_at - now) < 12 * 3600
 
                 needs_run = (
                     force
                     or not last_ka
+                    or urgent
                     or ((now - last_ka) > 6 * 3600 and
                         (not exp_at or exp_at - now < 36 * 3600 or
                          a.get("ok") is not True))
@@ -3128,8 +3137,13 @@ async def run_keepalive_all(force: bool = False) -> dict:
                     skipped.append({"id": aid, "label": label, "reason": "Session is sufficient and was recently kept alive"})
                     continue
 
-                log.info("[Auto keepalive] Silently renewing and waking the VM for account %s (%s)...", label, aid)
+                if urgent:
+                    log.info("[Auto keepalive] Account %s (%s) expiring within 12h — urgent keep-alive", label, aid)
+                else:
+                    log.info("[Auto keepalive] Silently renewing and waking the VM for account %s (%s)...", label, aid)
                 res = await asyncio.to_thread(_probe_account_sync, aid, False)
+                if urgent:
+                    res["urgent"] = True
                 results.append(res)
                 log.info("[Auto keepalive] Account %s result: ok=%s expires_at=%s", label, res.get("ok"), res.get("expires_at"))
                 await asyncio.sleep(0.5)
@@ -3138,6 +3152,7 @@ async def run_keepalive_all(force: bool = False) -> dict:
                 "checked_at": now,
                 "refreshed_count": len(results),
                 "refreshed": results,
+                "urgent_count": sum(1 for r in results if r.get("urgent")),
                 "skipped_count": len(skipped),
                 "skipped": skipped,
             }
