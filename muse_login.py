@@ -60,6 +60,7 @@ _STUCK_VALUE_RECLICK_AFTER = 15.0
 # send a SECOND code and invalidate the one the user is about to
 # receive. If the code step never appears, the field is re-filled
 # after the grace (the click simply did not register).
+_IDENTIFIER_REFILL_GRACE = 5.0
 
 
 # ---------------- Page probes (all return plain JSON-able values) ----------------
