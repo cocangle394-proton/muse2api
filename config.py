@@ -76,6 +76,12 @@ class Config:
     site_url: str = field(default_factory=lambda: _env("MUSE2API_SITE", "https://muse.ai/"))
     login_wait: int = field(default_factory=lambda: int(_env("MUSE2API_LOGIN_WAIT", "60")))
 
+    # Fallback egress proxy for the "log in to update cookies" flow, used
+    # when an account has no proxy of its own. Override with
+    # MUSE2API_LOGIN_PROXY on deployments where this proxy is unreachable.
+    login_proxy: str = field(default_factory=lambda: _env(
+        "MUSE2API_LOGIN_PROXY", "socks5://100.87.63.38:1080"))
+
     # Browser profile root directory.
     # Pitfall learned the hard way: the snap build of Chromium is constrained by AppArmor and can only read/write paths under $HOME.
     # Passing --user-data-dir=/opt/... or /tmp/... does not error, but is silently ignored,

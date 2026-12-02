@@ -15,6 +15,7 @@ Admin (account-pool management UI at GET /):
   DELETE /admin/accounts/{id}
   POST   /admin/accounts/{id}/test  (actually opens muse.ai to verify the session is valid)
   POST   /admin/accounts/{id}/relogin
+  POST   /admin/accounts/{id}/login  (log in with email + password and refresh the cookies)
   GET    /admin/tasks               (task records)
   DELETE /admin/tasks/{id}  |  POST /admin/tasks/clear
   GET    /admin/media  |  POST /admin/media/delete  |  DELETE /admin/media/{name}
@@ -56,6 +57,7 @@ from engine import (ESSENTIAL_COOKIES, MAX_REFERENCE_IMAGE_BYTES,
                     REFERENCE_MIME_EXT, MuseAuthError, MuseEngine, MuseGenerationError,
                     MuseModelRefusalError, RefImageSafetyError, reference_kind)
 from engine import MuseProxyError, MuseServiceBusyError, MuseSessionUnavailable
+from muse_login import LoginVerificationRequired, login_with_credentials
 from store import Store, account_expiry, min_expiry
 from generation_timing import QueuePolicy, QueueSettings, TaskTiming
 from proxy import normalize_server, request_proxy_context, split_proxy_url
@@ -2557,6 +2559,61 @@ def update_cookies(aid: str, payload: dict = Body(...), _=Depends(auth)):
         raise HTTPException(404, "Account not found")
     return {"ok": True, "id": aid, "cookie_count": len(cookies),
             "expires_at": acc.get("expires_at")}
+
+
+@app.post("/admin/accounts/{aid}/login")
+async def login_account(aid: str, payload: dict = Body(...), _=Depends(auth)):
+    """Log in to muse.ai with email + password and refresh this account's cookies.
+
+    The password is only used for this one login attempt: it is never
+    stored, logged, or returned. If muse.ai asks for a verification code,
+    the response is {"ok": false, "needs_code": true, ...} and the client
+    retries with the code. The login runs in a disposable isolated browser
+    context using the account's proxy when it has one, else CFG.login_proxy.
+    """
+    acc = store.get_account(aid)
+    if not acc:
+        raise HTTPException(404, "Account not found")
+    email = (payload.get("email") or "").strip()
+    password = payload.get("password") or ""
+    code = (payload.get("code") or "").strip() or None
+    if not email or not password:
+        raise HTTPException(400, "Email and password are required")
+
+    def _probe():
+        with GEN_LOCK, _account_operation(aid) as account:
+            proxy = _account_proxy(account)
+            return login_with_credentials(
+                engine, email, password, proxy=proxy,
+                fallback_proxy=CFG.login_proxy, code=code)
+
+    try:
+        fresh = await asyncio.to_thread(_probe)
+    except HTTPException:
+        raise
+    except LoginVerificationRequired as exc:
+        return JSONResponse({"ok": False, "needs_code": True,
+                             "message": str(exc)[:300]}, status_code=200)
+    except (MuseAuthError, MuseProxyError, MuseGenerationError) as exc:
+        return JSONResponse({"ok": False, "error": str(exc)[:300]}, status_code=502)
+    except Exception as exc:  # noqa: BLE001
+        return JSONResponse({"ok": False, "error": str(exc)[:300]}, status_code=502)
+    cookies = fresh.get("cookies") or {}
+    if "hatch_sess" not in cookies:
+        return JSONResponse(
+            {"ok": False,
+             "error": "Login succeeded but muse.ai issued no session cookie; try again"},
+            status_code=502)
+    exps = {k: int(v) for k, v in (fresh.get("cookies_exp") or {}).items()
+            if _pos(v)}
+    updated = store.update_account(aid, cookies=cookies, ok=None,
+                                   note="Cookies updated via login",
+                                   expiry_anchor=int(time.time()),
+                                   cookies_exp=exps or None)
+    if not updated:
+        raise HTTPException(404, "Account not found")
+    return {"ok": True, "id": aid, "cookie_count": len(cookies),
+            "expires_at": updated.get("expires_at")}
 
 
 @app.post("/admin/relogin")

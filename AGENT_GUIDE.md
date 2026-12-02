@@ -275,6 +275,35 @@ or expired:
    them. The extension is required. Its popup also shows the manual
    paste format: `hatch_sess=...; hatch_vml=...`.
 
+### Updating cookies by logging in (no extension, no paste)
+
+An account's cookies can also be refreshed from the admin UI: in the
+Account Pool tab, "Login to update" opens a dialog for the account's
+muse.ai email + password; the server logs in to muse.ai in headless
+Chromium (isolated browser context) and stores the fresh cookies.
+Endpoint: `POST /admin/accounts/{id}/login`
+`{email, password}` (+ optional `{code}` if muse.ai asks for a
+verification code). Success returns
+`{ok: true, id, cookie_count, expires_at}` and stores the cookies with
+the note "Cookies updated via login". If muse.ai asks for a code, the
+endpoint returns `{"ok": false, "needs_code": true, "message": ...}`
+and the dialog asks for the code; a captcha / human-verification step
+or wrong credentials returns a 502 with a clear message instead of
+hanging. The password is only used for that one login: never stored,
+logged, or returned.
+
+Egress: the login uses the account's configured proxy when it has one,
+otherwise `MUSE2API_LOGIN_PROXY` (default
+`socks5://100.87.63.38:1080`). **That default proxy was down on
+2026-12-02** (its host left the tailnet), so on a machine without a
+direct route to muse.ai the login fails with a clear proxy error until
+a working proxy is set — either per-account, or via the env var.
+Driver: `muse_login.py` (`login_with_credentials`); its selectors are
+best-effort from public guides (identifier-first Meta Account flow:
+email/phone → Continue → password or verification code), NOT verified
+against the live login page. Tests: `tests/test_login_update_cookies.py`
+(driver stubbed; no live login — the owner tests it from the admin UI).
+
 ## 11. Known bugs and workarounds (as of 2026-11-27)
 
 Do not re-discover these. If you hit one, use the workaround and,

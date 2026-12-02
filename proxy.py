@@ -4,10 +4,12 @@ from __future__ import annotations
 import base64
 from contextlib import contextmanager
 import ipaddress
+import os
 import select
 import socket
 import socketserver
 import threading
+import time
 from urllib.parse import quote, unquote, urlsplit
 
 
@@ -258,3 +260,133 @@ class HTTPProxyRelay:
         self.server.shutdown()
         self.server.server_close()
         self.thread.join(timeout=2)
+
+# ---------------- Tailnet-only proxy forwarding ----------------
+def _tunnel_proxy_settings():
+    """CONNECT proxy that reaches tailnet-only hosts (Muse VM only).
+
+    The VM has no Tailscale interface; it reaches the tailnet through the
+    runtime's egress CONNECT proxy. Credentials (if any) come from the
+    HTTPS_PROXY env var and are never logged or stored.
+    """
+    hp = os.environ.get("HTTPS_PROXY", "") or os.environ.get("https_proxy", "")
+    u = urlsplit(hp) if hp else None
+    if u and u.hostname:
+        auth = ""
+        if u.username:
+            auth = base64.b64encode(
+                f"{u.username}:{u.password or ''}".encode()).decode()
+        return u.hostname, 3130, auth
+    return "hatch-egress-proxy", 3130, ""
+
+
+def _connect_via_tunnel(target_host, target_port, timeout=30):
+    """Open a TCP connection to a tailnet-only host through the egress CONNECT proxy."""
+    proxy_host, proxy_port, auth = _tunnel_proxy_settings()
+    s = socket.create_connection((proxy_host, proxy_port), timeout=timeout)
+    req = (f"CONNECT {target_host}:{target_port} HTTP/1.1\r\n"
+           f"Host: {target_host}:{target_port}\r\n")
+    if auth:
+        req += f"Proxy-Authorization: Basic {auth}\r\n"
+    req += "\r\n"
+    s.sendall(req.encode())
+    buf = b""
+    s.settimeout(timeout)
+    while b"\r\n\r\n" not in buf:
+        chunk = s.recv(4096)
+        if not chunk:
+            raise OSError("tunnel proxy closed the connection")
+        buf += chunk
+    if b" 200 " not in buf.split(b"\r\n", 1)[0]:
+        raise OSError("tunnel CONNECT failed")
+    return s
+
+
+class _ForwardHandler(socketserver.BaseRequestHandler):
+    def handle(self):
+        upstream = None
+        try:
+            upstream = _connect_via_tunnel(self.server.target_host,
+                                           self.server.target_port)
+            client = self.request
+            client.settimeout(60)
+            upstream.settimeout(60)
+            idle_since = time.time()
+            while time.time() - idle_since < 60:
+                readable, _, _ = select.select([client, upstream], [], [], 1)
+                if not readable:
+                    continue
+                idle_since = time.time()
+                for source in readable:
+                    data = source.recv(65536)
+                    if not data:
+                        return
+                    (upstream if source is client else client).sendall(data)
+            return
+        except OSError:
+            return
+        finally:
+            for sock in (self.request, upstream):
+                if sock:
+                    try:
+                        sock.close()
+                    except OSError:
+                        pass
+
+
+class TailnetForwarder:
+    """Listen on 127.0.0.1:0 and forward each connection through the egress
+    CONNECT proxy to a tailnet-only host:port (e.g. a SOCKS5 proxy on a
+    Tailscale IP that this machine cannot reach directly)."""
+
+    def __init__(self, target_host: str, target_port: int):
+        self.server = _RelayServer(("127.0.0.1", 0), _ForwardHandler)
+        self.server.target_host = target_host
+        self.server.target_port = target_port
+        self.port = self.server.server_address[1]
+        self.thread = threading.Thread(target=self.server.serve_forever,
+                                       kwargs={"poll_interval": 0.1}, daemon=True)
+        self.thread.start()
+
+    def close(self):
+        try:
+            self.server.shutdown()
+        except Exception:
+            pass
+        try:
+            self.server.server_close()
+        except Exception:
+            pass
+        self.thread.join(timeout=2)
+
+
+def ensure_proxy_reachable(proxy: dict, timeout: float = 5.0):
+    """Return (proxy, closer) with the proxy reachable from this machine.
+
+    If the proxy host answers a direct TCP connection, the proxy is
+    returned unchanged and the closer is a no-op. Otherwise a local
+    forwarder through the egress CONNECT proxy is started and a
+    rewritten socks5://127.0.0.1:<port> proxy is returned; the closer
+    stops the forwarder. Raises OSError when neither path works.
+    """
+    parsed = urlsplit(normalize_server(proxy["server"]))
+    host, port = parsed.hostname, parsed.port
+    try:
+        probe = socket.create_connection((host, port), timeout=timeout)
+        probe.close()
+        return proxy, lambda: None
+    except OSError:
+        pass
+    # Not directly reachable: try the egress tunnel. Probe the tunnel path
+    # first so a dead target fails here with a clear error instead of
+    # surfacing as a confusing SOCKS error inside the browser later.
+    try:
+        probe = _connect_via_tunnel(host, port, timeout=15)
+        probe.close()
+    except OSError as exc:
+        raise OSError(
+            f"Proxy {host}:{port} is not reachable directly or through "
+            f"the egress tunnel ({exc}); check the proxy host is online") from exc
+    forwarder = TailnetForwarder(host, port)
+    rewritten = {**proxy, "server": f"socks5://127.0.0.1:{forwarder.port}"}
+    return rewritten, forwarder.close

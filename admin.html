@@ -732,6 +732,7 @@ t = requests.post(<span class="s">"BASE/v1/videos"</span>, json={<span class="s"
           <tr><td class="mono">POST</td><td class="mono">/admin/accounts/{id}/test</td><td>Verify the session for real (also refreshes quota)</td></tr>
           <tr><td class="mono">POST</td><td class="mono">/admin/accounts/{id}/quota</td><td>Read this account's remaining quota live</td></tr>
           <tr><td class="mono">POST</td><td class="mono">/admin/accounts/{id}/cookies</td><td>Update this account's cookies</td></tr>
+          <tr><td class="mono">POST</td><td class="mono">/admin/accounts/{id}/login</td><td>Log in with email + password (and verification code if asked) and refresh this account's cookies</td></tr>
           <tr><td class="mono">GET</td><td class="mono">/admin/tasks</td><td>Tasks</td></tr>
           <tr><td class="mono">GET</td><td class="mono">/admin/media</td><td>Media library list</td></tr>
           <tr><td class="mono">POST</td><td class="mono">/admin/media/delete</td><td>Delete media files in batch</td></tr>
@@ -832,6 +833,27 @@ t = requests.post(<span class="s">"BASE/v1/videos"</span>, json={<span class="s"
       <button type="button" class="danger" id="proxyRemove">Remove proxy</button>
       <button type="button" class="ghost" onclick="$('proxyDialog').close()">Cancel</button>
       <button type="submit" id="proxySave">Save</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="loginDialog" class="proxy-dialog" aria-labelledby="loginTitle" aria-describedby="loginHelp">
+  <form id="loginForm">
+    <h2 id="loginTitle">Log in to update cookies</h2>
+    <p class="hint" id="loginHelp">The server logs in to muse.ai with this account and refreshes its cookies. The password is only used for this one login and is never stored. If muse.ai asks for a verification code, enter it below and log in again.</p>
+    <label for="loginEmail">muse.ai email</label>
+    <input id="loginEmail" type="email" autocomplete="username" spellcheck="false" placeholder="name@example.com">
+    <label for="loginPassword">muse.ai password</label>
+    <input id="loginPassword" type="password" autocomplete="current-password">
+    <div id="loginCodeRow" hidden>
+      <label for="loginCode">Verification code</label>
+      <input id="loginCode" type="text" autocomplete="one-time-code" inputmode="numeric" spellcheck="false" placeholder="6-digit code from SMS or email">
+      <p class="hint">muse.ai sent a verification code by SMS or email. Enter it and log in again with the same email and password.</p>
+    </div>
+    <div id="loginError" role="alert"></div>
+    <div class="proxy-actions">
+      <button type="button" class="ghost" onclick="$('loginDialog').close()">Cancel</button>
+      <button type="submit" id="loginSubmit">Log in</button>
     </div>
   </form>
 </dialog>
@@ -1145,6 +1167,17 @@ const I18N_EN = {
   "Disable": "Disable",
   "Rename": "Rename",
   "Update cookies": "Update cookies",
+  "Login to update": "Login to update",
+  "Log in to update cookies": "Log in to update cookies",
+  "The server logs in to muse.ai with this account and refreshes its cookies. The password is only used for this one login and is never stored. If muse.ai asks for a verification code, enter it below and log in again.": "The server logs in to muse.ai with this account and refreshes its cookies. The password is only used for this one login and is never stored. If muse.ai asks for a verification code, enter it below and log in again.",
+  "muse.ai email": "muse.ai email",
+  "muse.ai password": "muse.ai password",
+  "Verification code": "Verification code",
+  "6-digit code from SMS or email": "6-digit code from SMS or email",
+  "muse.ai sent a verification code by SMS or email. Enter it and log in again with the same email and password.": "muse.ai sent a verification code by SMS or email. Enter it and log in again with the same email and password.",
+  "Log in": "Log in",
+  "Enter the muse.ai email and password.": "Enter the muse.ai email and password.",
+  "muse.ai asked for a verification code — enter it and log in again.": "muse.ai asked for a verification code — enter it and log in again.",
   "Delete": "Delete",
   "🔑 Enter the API Key in the top-right corner and click \"Save\" first": "🔑 Enter the API Key in the top-right corner and click \"Save\" first",
   "Please paste a cookie first": "Please paste a cookie first",
@@ -1867,6 +1900,7 @@ async function loadPool(){
           <button class="ghost mini" onclick="toggleAcc('${a.id}', ${!a.enabled})">${a.enabled ? 'Disable' : 'Enable'}</button>
           <button class="ghost mini" onclick="renameAcc('${a.id}','${esc(a.label)}')">Rename</button>
           <button class="ghost mini" onclick="updateCookies('${a.id}')">Update cookies</button>
+          <button class="ghost mini" onclick="openLogin('${a.id}')">Login to update</button>
           <button class="danger mini" onclick="delAcc('${a.id}','${esc(a.label)}')">Delete</button>
         </div></td>
       </tr>`;
@@ -2063,6 +2097,57 @@ async function updateCookies(id){
     toast(`Cookies updated (${r.cookie_count})`, 'ok'); loadPool();
   }catch(e){ toast('Update failed: ' + e.message, 'bad'); }
 }
+
+let loginAccountId = null;
+let loginBusy = false;
+function openLogin(id){
+  loginAccountId = id;
+  loginBusy = false;
+  $('loginForm').reset();
+  $('loginCodeRow').hidden = true;
+  $('loginError').textContent = '';
+  $('loginSubmit').disabled = false;
+  $('loginDialog').showModal();
+  $('loginEmail').focus();
+}
+$('loginDialog').addEventListener('close', () => {
+  // Never leave credentials in the form after the dialog closes.
+  $('loginForm').reset();
+  $('loginCodeRow').hidden = true;
+  $('loginError').textContent = '';
+  loginAccountId = null;
+  loginBusy = false;
+});
+$('loginForm').addEventListener('submit', async event => {
+  event.preventDefault();
+  const id = loginAccountId;
+  if (!id || loginBusy) return;
+  const email = $('loginEmail').value.trim();
+  const password = $('loginPassword').value;
+  const code = $('loginCode').value.trim();
+  if (!email || !password){
+    $('loginError').textContent = 'Enter the muse.ai email and password.';
+    return;
+  }
+  loginBusy = true;
+  $('loginSubmit').disabled = true;
+  $('loginError').textContent = '';
+  try{
+    const body = {email, password};
+    if (code) body.code = code;
+    const r = await api(`/admin/accounts/${id}/login`, {method:'POST', body: JSON.stringify(body)});
+    if (r.needs_code){
+      $('loginCodeRow').hidden = false;
+      $('loginError').textContent = r.message || 'muse.ai asked for a verification code — enter it and log in again.';
+      $('loginCode').focus();
+      return;
+    }
+    toast(`Cookies updated via login (${r.cookie_count})`, 'ok');
+    $('loginDialog').close();
+    loadPool();
+  }catch(e){ $('loginError').textContent = 'Login failed: ' + e.message; }
+  finally { loginBusy = false; $('loginSubmit').disabled = false; }
+});
 
 async function delAcc(id, label){
   if (!confirm(`Delete account "${label}"? This cannot be undone.`)) return;
