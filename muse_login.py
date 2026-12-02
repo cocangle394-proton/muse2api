@@ -46,6 +46,11 @@ _STEP_POLL = 1.0
 # page transitions; wait this long before concluding the code did not
 # advance the flow (the caller may then ask for another code).
 _CODE_GRACE = 10.0
+# A filled field whose page has not advanced for this long gets its
+# Continue/Verify button clicked again — the first click may have raced
+# a page reload. (The reload-wipe case is handled by the value checks
+# below; this covers a click that simply did not register.)
+_STUCK_VALUE_RECLICK_AFTER = 15.0
 
 
 # ---------------- Page probes (all return plain JSON-able values) ----------------
@@ -158,6 +163,21 @@ _CODE_FILL_JS = """(function(){
   return false;
 })()"""
 
+_CODE_VALUE_JS = """(function(){
+  const vis = e => e && e.getClientRects().length > 0
+    && getComputedStyle(e).visibility !== 'hidden' && !e.disabled;
+  const single = [...document.querySelectorAll(
+    'input[autocomplete="one-time-code"],input[inputmode="numeric"],'
+    'input[inputmode="decimal"],input[name*="code" i],input[id*="code" i],'
+    'input[id*="otp" i],input[name*="otp" i]')].find(vis);
+  if (single) return single.value ? single.value : '';
+  const boxes = [...document.querySelectorAll('input')].filter(e =>
+    vis(e) && ((e.getAttribute('maxlength') === '1') || (e.inputMode === 'numeric'))
+    && e.type !== 'password' && e.type !== 'email');
+  return boxes.map(e => e.value ? e.value : '').join('');
+})()"""
+
+
 _CLICK_JS = """(function(){
   const vis = e => e && e.getClientRects().length > 0
     && getComputedStyle(e).visibility !== 'hidden' && !e.disabled;
@@ -224,9 +244,10 @@ class LoginSession:
         self._forwarder_closer = lambda: None  # noqa: E731
         self._closed = False
         self._started = False
-        self._identifier_done = False
-        self._password_done = False
-        self._code_used = False
+        # When a filled field was last seen holding a value without the
+        # page advancing (for the stuck-click re-click); None = not seen.
+        self._identifier_seen_at = None
+        self._password_seen_at = None
         self._code_submitted_at = None
         if proxy:
             proxy_dict = dict(proxy)
@@ -265,6 +286,23 @@ class LoginSession:
         engine.current_context_id = None
         local.proxy_config = None
 
+    def _field_value(self, finder_js: str) -> str:
+        """Current value of the input found by finder_js ("" when the
+        field is absent or empty)."""
+        try:
+            return self.page.js(
+                "(function(){var el=(%s);return el ? el.value : '';})()" % finder_js) or ""
+        except Exception:
+            return ""
+
+    def _code_value(self) -> str:
+        """Current value of the verification-code field (single input
+        or joined one-digit boxes); "" when absent or empty."""
+        try:
+            return self.page.js(_CODE_VALUE_JS) or ""
+        except Exception:
+            return ""
+
     def advance(self, code=None):
         """Drive the login until a terminal outcome.
 
@@ -278,13 +316,20 @@ class LoginSession:
         (captcha, timeout, unexpected page).
         """
         if code is not None:
-            # A fresh code for this attempt: the previous one (if any)
-            # did not advance the flow, so allow the new one to be filled.
-            self._code_used = False
+            # A fresh code for this attempt: the field comparison in the
+            # code branch decides whether it needs filling, so no flag
+            # reset is needed — the new code overwrites an old one.
             self._code_submitted_at = None
         if not self._started:
             self.page.send("Page.navigate", {"url": LOGIN_URL})
             self._started = True
+        # A step is driven by what the field HOLDS, not by a one-shot
+        # flag: muse.ai may reload the page mid-login (e.g. its bot check
+        # redirect), which wipes a filled value. The old code filled once
+        # and then waited out the whole deadline on an empty field.
+        # So: empty field -> fill + click (again, if needed); field
+        # holding a value -> wait for the transition, re-clicking after
+        # a while if the page still has not advanced.
         deadline = time.monotonic() + LOGIN_TIMEOUT
         while time.monotonic() < deadline:
             state = _state(self.page)
@@ -301,45 +346,59 @@ class LoginSession:
             if state.get("code"):
                 if code is None:
                     return ("needs_code", None)
-                if self._code_used:
-                    if (self._code_submitted_at is not None
-                            and time.monotonic() < self._code_submitted_at + _CODE_GRACE):
-                        time.sleep(_STEP_POLL)
-                        continue
-                    return ("needs_code", None)
-                if not self.page.js(_CODE_FILL_JS % (json.dumps(code), json.dumps(code))):
-                    raise MuseGenerationError(
-                        "muse.ai asked for a verification code but the code field "
-                        "could not be filled; try again or log in manually")
-                self._code_used = True
-                self._code_submitted_at = time.monotonic()
-                self.page.js(_CLICK_JS)
-                time.sleep(_STEP_POLL)
-                continue
-            if state.get("password"):
-                if self._password_done:
+                if self._code_value() != code:
+                    # Empty, or still holding a previous code: fill the
+                    # supplied code (a reload may have wiped the field).
+                    if not self.page.js(_CODE_FILL_JS % (json.dumps(code), json.dumps(code))):
+                        raise MuseGenerationError(
+                            "muse.ai asked for a verification code but the code field "
+                            "could not be filled; try again or log in manually")
+                    self._code_submitted_at = time.monotonic()
+                    self.page.js(_CLICK_JS)
                     time.sleep(_STEP_POLL)
                     continue
-                if not self.password:
-                    raise MuseAuthError(
-                        "muse.ai asked for a password; enter the account password "
-                        "and log in again")
-                if not self.page.js(_set_value_js(_PASSWORD_FINDER, self.password)):
-                    raise MuseGenerationError(
-                        "muse.ai showed a password field that could not be filled")
-                self._password_done = True
-                self.page.js(_CLICK_JS)
+                # The field already holds this exact code: wait for the
+                # page to accept it; if it still waits past the grace,
+                # ask for another code instead of retrying forever.
+                if (self._code_submitted_at is not None
+                        and time.monotonic() < self._code_submitted_at + _CODE_GRACE):
+                    time.sleep(_STEP_POLL)
+                    continue
+                return ("needs_code", None)
+            if state.get("password"):
+                if not self._field_value(_PASSWORD_FINDER):
+                    if not self.password:
+                        raise MuseAuthError(
+                            "muse.ai asked for a password; enter the account password "
+                            "and log in again")
+                    if not self.page.js(_set_value_js(_PASSWORD_FINDER, self.password)):
+                        raise MuseGenerationError(
+                            "muse.ai showed a password field that could not be filled")
+                    self._password_seen_at = None
+                    self.page.js(_CLICK_JS)
+                    time.sleep(_STEP_POLL)
+                    continue
+                if self._password_seen_at is None:
+                    self._password_seen_at = time.monotonic()
+                elif time.monotonic() - self._password_seen_at > _STUCK_VALUE_RECLICK_AFTER:
+                    self.page.js(_CLICK_JS)
+                    self._password_seen_at = time.monotonic()
                 time.sleep(_STEP_POLL)
                 continue
             if state.get("identifier"):
-                if self._identifier_done:
+                if not self._field_value(_IDENTIFIER_FINDER):
+                    if not self.page.js(_set_value_js(_IDENTIFIER_FINDER, self.email)):
+                        raise MuseGenerationError(
+                            "muse.ai showed a sign-in field that could not be filled")
+                    self._identifier_seen_at = None
+                    self.page.js(_CLICK_JS)
                     time.sleep(_STEP_POLL)
                     continue
-                if not self.page.js(_set_value_js(_IDENTIFIER_FINDER, self.email)):
-                    raise MuseGenerationError(
-                        "muse.ai showed a sign-in field that could not be filled")
-                self._identifier_done = True
-                self.page.js(_CLICK_JS)
+                if self._identifier_seen_at is None:
+                    self._identifier_seen_at = time.monotonic()
+                elif time.monotonic() - self._identifier_seen_at > _STUCK_VALUE_RECLICK_AFTER:
+                    self.page.js(_CLICK_JS)
+                    self._identifier_seen_at = time.monotonic()
                 time.sleep(_STEP_POLL)
                 continue
             time.sleep(_STEP_POLL)

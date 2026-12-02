@@ -11,6 +11,7 @@ import importlib.util
 import json
 import logging
 import os
+import re
 from pathlib import Path
 import sys
 import tempfile
@@ -139,12 +140,24 @@ class _FakeAuthError(Exception):
 
 class FakePage:
     """Scripted muse.ai page for the real LoginSession.advance(): each
-    click (Continue / Verify) moves to the next scripted state."""
+    click (Continue / Verify) moves to the next scripted state, and the
+    page models input values — the driver decides by what the field
+    holds, so the fake must too. stuck_clicks=N makes the first N clicks
+    not advance the state (a reload that wipes the field); sticky_value
+    keeps the filled value across clicks (a submitted code the page
+    still shows); wipe_on_clicks={k} makes click number k wipe the field
+    without advancing (a reload on that exact step — the identifier step
+    consumes every stuck_click, so a code-step wipe needs this)."""
 
-    def __init__(self, states):
+    def __init__(self, states, stuck_clicks=0, sticky_value=False, wipe_on_clicks=None):
         self.states = states
         self.idx = 0
+        self.value = ""
+        self.stuck_clicks = stuck_clicks
+        self.sticky_value = sticky_value
+        self.wipe_on_clicks = set(wipe_on_clicks or ())
         self.fills = []
+        self.clicks = 0
         self.sent = []
         self.closed = False
 
@@ -159,9 +172,30 @@ class FakePage:
         if "hasChat" in expr:  # the state probe
             return json.dumps(self._state())
         if "requestSubmit" in expr:  # the click helper
-            self.idx += 1
+            self.clicks += 1
+            if self.clicks in self.wipe_on_clicks:
+                self.value = ""  # reload wipes the field, state unchanged
+                return True
+            if self.stuck_clicks > 0:
+                self.stuck_clicks -= 1
+            else:
+                self.idx += 1
+            if not self.sticky_value:
+                self.value = ""
             return True
-        self.fills.append(expr)  # identifier / password / code fill
+        if "return el ? el.value : ''" in expr:  # identifier/password value probe
+            return self.value
+        if "boxes.map" in expr:  # code value probe
+            return self.value
+        # Any fill: record the value it sets (code fill carries it as
+        # `const code = "..."`; identifier/password as setter.call).
+        m = re.search(r'const code = "([^"]+)"', expr)
+        if m:
+            self.value = m.group(1)
+        else:
+            m = re.search(r'setter\.call\(el, "((?:[^"\\]|\\.)*)"', expr)
+            self.value = json.loads('"' + m.group(1) + '"') if m else "filled"
+        self.fills.append(expr)
         return True
 
     def send(self, method, params=None, timeout=None):
@@ -203,9 +237,8 @@ def make_real_session(ml, page, email="a@example.com", password=None):
     sess._forwarder_closer = lambda: None
     sess._closed = False
     sess._started = False
-    sess._identifier_done = False
-    sess._password_done = False
-    sess._code_used = False
+    sess._identifier_seen_at = None
+    sess._password_seen_at = None
     sess._code_submitted_at = None
     return sess
 
@@ -477,25 +510,68 @@ async def main():
             expect("rejected" in str(exc).lower(), f"error must name the rejection, got {exc}")
         sess2.close()
 
-        # --- Code step still showing after a submit: another code may follow ---
+        # --- Reload wipes a filled value: the driver re-fills the SAME
+        # code instead of stalling (this was the live bug: muse.ai's
+        # bot-check redirect reloaded the page after Continue, the
+        # identifier value was lost, and the one-shot flag never retried).
+        page3 = FakePage([{"identifier": True}, {"code": True}, {"hasChat": True}],
+                         wipe_on_clicks={2})
+        sess3 = make_real_session(ml, page3)
+        status, _ = sess3.advance()
+        expect(status == "needs_code", f"expected needs_code, got {status}")
+        status, fresh = sess3.advance(code="111111")
+        expect(status == "cookies",
+               f"a wiped code must be re-filled, got {status}")
+        expect(sum("111111" in expr for expr in page3.fills) == 2,
+               f"the code must be filled twice (wiped once), "
+               f"code-fills={sum('111111' in e for e in page3.fills)} "
+               f"total-fills={len(page3.fills)}")
+        expect(fresh["cookies"].get("hatch_sess") == "sess-from-page",
+               "cookies must come from the same page after the re-fill")
+        sess3.close()
+
+        # --- Code submitted but the page still shows it (value persists
+        # past the grace): ask for another code, then overwrite the old
+        # one with the new code in the SAME field.
         ml._CODE_GRACE = 0.01
         try:
-            page3 = FakePage([{"identifier": True}, {"code": True}, {"code": True},
-                              {"hasChat": True}])
-            sess3 = make_real_session(ml, page3)
-            status, _ = sess3.advance()
+            page4 = FakePage([{"identifier": True}, {"code": True}, {"code": True},
+                              {"hasChat": True}], sticky_value=True)
+            sess4 = make_real_session(ml, page4)
+            status, _ = sess4.advance()
             expect(status == "needs_code", f"expected needs_code, got {status}")
-            status, fresh = sess3.advance(code="111111")
+            status, fresh = sess4.advance(code="111111")
             expect(status == "needs_code",
                    f"a code that does not advance must return needs_code, got {status}")
-            status, fresh = sess3.advance(code="222222")
+            status, fresh = sess4.advance(code="222222")
             expect(status == "cookies",
                    f"a fresh code on the same page must complete, got {status}")
-            expect(any("222222" in expr for expr in page3.fills),
-                   "the second code must be filled into the same page")
-            sess3.close()
+            expect(any("222222" in expr for expr in page4.fills),
+                   "the second code must overwrite the first in the same field")
+            sess4.close()
         finally:
             ml._CODE_GRACE = 10.0
+
+        # --- Filled value stuck, page not advancing: Continue is clicked
+        # again instead of waiting out the deadline doing nothing.
+        ml.LOGIN_TIMEOUT = 3
+        ml._STUCK_VALUE_RECLICK_AFTER = 0.01
+        try:
+            page5 = FakePage([{"identifier": True}], stuck_clicks=999,
+                             sticky_value=True)
+            sess5 = make_real_session(ml, page5)
+            try:
+                sess5.advance()
+                expect(False, "a stuck login must time out")
+            except ml.MuseGenerationError as exc:
+                expect("did not complete in time" in str(exc),
+                       f"expected the timeout error, got {exc}")
+            expect(page5.clicks >= 2,
+                   f"Continue must be re-clicked while stuck, got {page5.clicks} clicks")
+            sess5.close()
+        finally:
+            ml.LOGIN_TIMEOUT = 150.0
+            ml._STUCK_VALUE_RECLICK_AFTER = 15.0
 
         root.removeHandler(capture)
         print(f"test_login_update_cookies: {checks} checks passed")
