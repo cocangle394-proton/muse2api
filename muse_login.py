@@ -1,27 +1,34 @@
-"""Log in to muse.ai with email + password in headless Chromium and refresh
-an account's cookies. Used by POST /admin/accounts/{aid}/login.
+"""Log in to muse.ai in headless Chromium and refresh an account's
+cookies. Used by POST /admin/accounts/{aid}/login.
 
-Flow (Meta Account sign-in, from public guides — NOT yet verified against
-the live page: the only egress path to muse.ai from this VM, the SOCKS5
-proxy 100.87.63.38:1080, was down when this was written, 2026-12-02, so
-the selectors below are best-effort and must be checked on the first
-live run):
-  muse.ai hands off to auth.muse.ai; one identifier field ("Mobile number
-  or email address") + Continue; then either a password field or a
-  verification code (SMS/email), possibly 2FA. The driver therefore fills
-  whatever step appears instead of assuming a single email+password form,
-  and never hangs on a step it cannot complete: a code / captcha step
-  returns a clear error naming the step.
+Flow (Meta Account sign-in; the identifier-first -> verification-code
+shape was verified live on 2026-12-02, the password step never appears
+for this flow): muse.ai asks for an identifier ("Mobile number or email
+address") + Continue, then usually a verification code (SMS/email),
+sometimes a password. The driver fills whatever step appears instead
+of assuming a single email+password form, and never hangs on a step it
+cannot complete: a code / captcha step returns a clear error naming the
+step.
 
-The password / code are only ever held in memory for the duration of the
-attempt: never written to disk, never logged, never returned in any
-response. The login runs in a disposable isolated browser context, so it
-never touches the generation browser's cookies.
+Two-step OTP shape (this is the important part): step 1 drives the
+browser to the code step and STOPS there, keeping the page and its
+isolated browser context alive in a LoginSession; step 2 fills the code
+into the SAME page, so the code the user received stays valid. Closing
+the page between the steps destroys the login attempt and muse.ai
+treats the next attempt as a new login (new code sent, old code
+rejected) — that was the bug in the first version, which closed the
+page in a finally and retried the code in a fresh browser.
+
+The password / code are only ever held in memory for the duration of
+the attempt: never written to disk, never logged, never returned in any
+response. The login runs in a disposable isolated browser context, so
+it never touches the generation browser's cookies.
 """
 from __future__ import annotations
 
 import json
 import re
+import shutil
 import time
 
 from engine import MuseAuthError, MuseGenerationError, MuseProxyError
@@ -30,14 +37,15 @@ from proxy import ensure_proxy_reachable
 LOGIN_URL = "https://muse.ai/"
 CHAT_URL = "https://muse.ai/thread/new"
 
-# Overall budget for the whole login flow (identifier -> code/password -> chat).
+# Overall budget for one drive of the login flow (identifier -> code /
+# password -> chat). Reset on every advance() call, so the user taking
+# minutes to fetch the code does not eat the budget.
 LOGIN_TIMEOUT = 150.0
 _STEP_POLL = 1.0
-
-
-class LoginVerificationRequired(MuseAuthError):
-    """muse.ai asked for a verification code; the caller should ask the
-    user for it and retry with the code."""
+# After a code is submitted, the code step may linger briefly while the
+# page transitions; wait this long before concluding the code did not
+# advance the flow (the caller may then ask for another code).
+_CODE_GRACE = 10.0
 
 
 # ---------------- Page probes (all return plain JSON-able values) ----------------
@@ -193,122 +201,231 @@ def _read_all_cookies(page) -> dict:
 
 
 # ---------------- Driver ----------------
-def login_with_credentials(engine, email, password, proxy=None,
-                           fallback_proxy=None, code=None):
-    """Drive a headless-Chromium login and return {"cookies", "cookies_exp"}.
+class LoginSession:
+    """One headless-Chromium muse.ai login, kept open between the
+    identifier step and the verification-code step.
+
+    The session owns its page / browser context / proxy relay handles
+    explicitly — NOT via the engine's thread-local page — so it survives
+    across request threads (step 1 and step 2 run on different worker
+    threads). Call close() on success, failure, expiry, or cancel; it
+    is idempotent and never raises.
+    """
+
+    def __init__(self, engine, email, password=None, proxy=None,
+                 fallback_proxy=None):
+        self.engine = engine
+        self.email = email
+        self.password = password
+        self.page = None
+        self._context_id = None
+        self._relay = None
+        self._download_dir = None
+        self._forwarder_closer = lambda: None  # noqa: E731
+        self._closed = False
+        self._started = False
+        self._identifier_done = False
+        self._password_done = False
+        self._code_used = False
+        self._code_submitted_at = None
+        if proxy:
+            proxy_dict = dict(proxy)
+        elif fallback_proxy:
+            proxy_dict = {"server": fallback_proxy}
+        else:
+            proxy_dict = None
+        closer = lambda: None  # noqa: E731
+        if proxy_dict:
+            try:
+                proxy_dict, closer = ensure_proxy_reachable(proxy_dict)
+            except OSError as exc:
+                raise MuseProxyError(str(exc)) from exc
+        self._forwarder_closer = closer
+        try:
+            engine.start()
+            page = engine._open_page(proxy=proxy_dict) if proxy_dict else engine._open_page()
+        except Exception:
+            try:
+                closer()
+            except Exception:
+                pass
+            raise
+        self.page = page
+        # The engine keeps the page / context / proxy relay in
+        # thread-local storage belonging to this worker thread. The
+        # session must outlive the thread, so take the handles over here
+        # and clear the thread-locals — otherwise a later generation task
+        # on this thread could reuse or close this login's page.
+        local = engine._ensure_local()
+        self._relay = getattr(local, "proxy_relay", None)
+        local.proxy_relay = None
+        self._download_dir = getattr(local, "download_dir", None)
+        local.download_dir = None
+        self._context_id = engine.current_context_id
+        engine.current_context_id = None
+        local.proxy_config = None
+
+    def advance(self, code=None):
+        """Drive the login until a terminal outcome.
+
+        Returns ("cookies", {"cookies": ..., "cookies_exp": ...}) when
+        muse.ai shows a logged-in chat screen, or ("needs_code", None)
+        when muse.ai waits for a verification code — the page stays open
+        in that case, so the caller keeps this session and calls
+        advance(code=...) with the code the user received.
+        Raises MuseAuthError (wrong credentials / rejected),
+        MuseProxyError (egress path failed), MuseGenerationError
+        (captcha, timeout, unexpected page).
+        """
+        if code is not None:
+            # A fresh code for this attempt: the previous one (if any)
+            # did not advance the flow, so allow the new one to be filled.
+            self._code_used = False
+            self._code_submitted_at = None
+        if not self._started:
+            self.page.send("Page.navigate", {"url": LOGIN_URL})
+            self._started = True
+        deadline = time.monotonic() + LOGIN_TIMEOUT
+        while time.monotonic() < deadline:
+            state = _state(self.page)
+            if state.get("hasChat"):
+                break
+            if state.get("captcha"):
+                raise MuseGenerationError(
+                    "muse.ai showed a captcha / human-verification challenge; "
+                    "log in manually in a browser and import the cookies instead")
+            if state.get("rejected"):
+                raise MuseAuthError(
+                    "muse.ai rejected the login (wrong email, password or code); "
+                    "check the credentials and try again")
+            if state.get("code"):
+                if code is None:
+                    return ("needs_code", None)
+                if self._code_used:
+                    if (self._code_submitted_at is not None
+                            and time.monotonic() < self._code_submitted_at + _CODE_GRACE):
+                        time.sleep(_STEP_POLL)
+                        continue
+                    return ("needs_code", None)
+                if not self.page.js(_CODE_FILL_JS % (json.dumps(code), json.dumps(code))):
+                    raise MuseGenerationError(
+                        "muse.ai asked for a verification code but the code field "
+                        "could not be filled; try again or log in manually")
+                self._code_used = True
+                self._code_submitted_at = time.monotonic()
+                self.page.js(_CLICK_JS)
+                time.sleep(_STEP_POLL)
+                continue
+            if state.get("password"):
+                if self._password_done:
+                    time.sleep(_STEP_POLL)
+                    continue
+                if not self.password:
+                    raise MuseAuthError(
+                        "muse.ai asked for a password; enter the account password "
+                        "and log in again")
+                if not self.page.js(_set_value_js(_PASSWORD_FINDER, self.password)):
+                    raise MuseGenerationError(
+                        "muse.ai showed a password field that could not be filled")
+                self._password_done = True
+                self.page.js(_CLICK_JS)
+                time.sleep(_STEP_POLL)
+                continue
+            if state.get("identifier"):
+                if self._identifier_done:
+                    time.sleep(_STEP_POLL)
+                    continue
+                if not self.page.js(_set_value_js(_IDENTIFIER_FINDER, self.email)):
+                    raise MuseGenerationError(
+                        "muse.ai showed a sign-in field that could not be filled")
+                self._identifier_done = True
+                self.page.js(_CLICK_JS)
+                time.sleep(_STEP_POLL)
+                continue
+            time.sleep(_STEP_POLL)
+        else:
+            raise MuseGenerationError(
+                "Login did not complete in time (no sign-in form and no chat "
+                "screen appeared); check the server network and retry")
+        # Confirm the session the same way the engine confirms a live session:
+        # the chat page must show its input box.
+        self.page.send("Page.navigate", {"url": CHAT_URL})
+        if not self.engine._wait_ws_ready(self.page, timeout=30):
+            raise MuseGenerationError(
+                "Login finished but the muse.ai chat page did not load; "
+                "the session could not be confirmed")
+        try:
+            has_input = bool(self.page.js("!!document.querySelector('textarea')"))
+        except Exception:
+            has_input = False
+        if not has_input:
+            raise MuseAuthError(
+                "Login finished but muse.ai did not show a logged-in chat "
+                "screen; the credentials may have been rejected")
+        fresh = _read_all_cookies(self.page)
+        if "hatch_sess" not in fresh["cookies"]:
+            raise MuseAuthError(
+                "Login finished but muse.ai issued no session cookie "
+                "(hatch_sess); try again or import the cookies manually")
+        return ("cookies", fresh)
+
+    def close(self):
+        """Release the page, its isolated browser context, the proxy
+        relay and the forwarder. Idempotent; never raises."""
+        if self._closed:
+            return
+        self._closed = True
+        page, ctx_id = self.page, self._context_id
+        self.page = None
+        if page is not None:
+            try:
+                page.close()
+            except Exception:
+                pass
+        browser = getattr(self.engine, "browser", None)
+        if ctx_id and browser is not None:
+            try:
+                browser.send("Target.disposeBrowserContext",
+                             {"browserContextId": ctx_id})
+            except Exception:
+                pass
+            try:
+                with self.engine._contexts_lock:
+                    self.engine._active_contexts.discard(ctx_id)
+            except Exception:
+                pass
+        if self._relay is not None:
+            try:
+                self._relay.close()
+            except Exception:
+                pass
+            try:
+                with self.engine._contexts_lock:
+                    self.engine._proxy_relays.discard(self._relay)
+            except Exception:
+                pass
+        if self._download_dir:
+            shutil.rmtree(self._download_dir, ignore_errors=True)
+            try:
+                with self.engine._contexts_lock:
+                    self.engine._download_dirs.discard(self._download_dir)
+            except Exception:
+                pass
+        try:
+            self._forwarder_closer()
+        except Exception:
+            pass
+
+
+def start_login(engine, email, password=None, proxy=None,
+                fallback_proxy=None):
+    """Begin a muse.ai login attempt and return the live LoginSession.
 
     proxy: the account's configured proxy dict ({"server": ...}), if any.
     fallback_proxy: proxy URL string used when the account has no proxy
     (usually CFG.login_proxy); None means a direct connection.
-    code: verification code for the second step, when the user supplied one.
-    Raises LoginVerificationRequired (needs a code), MuseAuthError (wrong
-    credentials / rejected), MuseProxyError (egress path failed),
-    MuseGenerationError (captcha, timeout, unexpected page).
+    Raises MuseProxyError (egress path failed) or MuseGenerationError
+    (browser / isolated context could not be started). The caller drives
+    the session with advance() and must close() it on every path.
     """
-    if proxy:
-        proxy_dict = dict(proxy)
-    elif fallback_proxy:
-        proxy_dict = {"server": fallback_proxy}
-    else:
-        proxy_dict = None
-    closer = lambda: None  # noqa: E731
-    if proxy_dict:
-        try:
-            proxy_dict, closer = ensure_proxy_reachable(proxy_dict)
-        except OSError as exc:
-            raise MuseProxyError(str(exc)) from exc
-    try:
-        engine.start()
-        page = engine._open_page(proxy=proxy_dict) if proxy_dict else engine._open_page()
-        engine.page = page  # _close_page() releases this page + context.
-        try:
-            return _drive_login(engine, page, email, password, code)
-        finally:
-            engine._close_page()
-    finally:
-        closer()
-
-
-def _drive_login(engine, page, email, password, code):
-    page.send("Page.navigate", {"url": LOGIN_URL})
-    deadline = time.monotonic() + LOGIN_TIMEOUT
-    identifier_done = False
-    password_done = False
-    code_used = False
-    while time.monotonic() < deadline:
-        state = _state(page)
-        if state.get("hasChat"):
-            break
-        if state.get("captcha"):
-            raise MuseGenerationError(
-                "muse.ai showed a captcha / human-verification challenge; "
-                "log in manually in a browser and import the cookies instead")
-        if state.get("rejected"):
-            raise MuseAuthError(
-                "muse.ai rejected the login (wrong email, password or code); "
-                "check the credentials and try again")
-        if state.get("code"):
-            if not code or code_used:
-                raise LoginVerificationRequired(
-                    "muse.ai asked for a verification code (sent by SMS or "
-                    "email); enter the code and log in again")
-            if not page.js(_CODE_FILL_JS % (json.dumps(code), json.dumps(code))):
-                raise MuseGenerationError(
-                    "muse.ai asked for a verification code but the code field "
-                    "could not be filled; try again or log in manually")
-            code_used = True
-            page.js(_CLICK_JS)
-            time.sleep(_STEP_POLL)
-            continue
-        if state.get("password"):
-            if password_done:
-                time.sleep(_STEP_POLL)
-                continue
-            if not password:
-                raise MuseAuthError(
-                    "muse.ai asked for a password; enter the account password "
-                    "and log in again")
-            if not page.js(_set_value_js(_PASSWORD_FINDER, password)):
-                raise MuseGenerationError(
-                    "muse.ai showed a password field that could not be filled")
-            password_done = True
-            page.js(_CLICK_JS)
-            time.sleep(_STEP_POLL)
-            continue
-        if state.get("identifier"):
-            if identifier_done:
-                time.sleep(_STEP_POLL)
-                continue
-            if not page.js(_set_value_js(_IDENTIFIER_FINDER, email)):
-                raise MuseGenerationError(
-                    "muse.ai showed a sign-in field that could not be filled")
-            identifier_done = True
-            page.js(_CLICK_JS)
-            time.sleep(_STEP_POLL)
-            continue
-        time.sleep(_STEP_POLL)
-    else:
-        raise MuseGenerationError(
-            "Login did not complete in time (no sign-in form and no chat "
-            "screen appeared); check the server network and retry")
-    # Confirm the session the same way the engine confirms a live session:
-    # the chat page must show its input box.
-    page.send("Page.navigate", {"url": CHAT_URL})
-    if not engine._wait_ws_ready(page, timeout=30):
-        raise MuseGenerationError(
-            "Login finished but the muse.ai chat page did not load; "
-            "the session could not be confirmed")
-    try:
-        has_input = bool(page.js("!!document.querySelector('textarea')"))
-    except Exception:
-        has_input = False
-    if not has_input:
-        raise MuseAuthError(
-            "Login finished but muse.ai did not show a logged-in chat "
-            "screen; the credentials may have been rejected")
-    fresh = _read_all_cookies(page)
-    if "hatch_sess" not in fresh["cookies"]:
-        raise MuseAuthError(
-            "Login finished but muse.ai issued no session cookie "
-            "(hatch_sess); try again or import the cookies manually")
-    return fresh
+    return LoginSession(engine, email, password, proxy, fallback_proxy)

@@ -61,7 +61,7 @@ from engine import (ESSENTIAL_COOKIES, MAX_REFERENCE_IMAGE_BYTES,
                     REFERENCE_MIME_EXT, MuseAuthError, MuseEngine, MuseGenerationError,
                     MuseModelRefusalError, RefImageSafetyError, reference_kind)
 from engine import MuseProxyError, MuseServiceBusyError, MuseSessionUnavailable
-from muse_login import LoginVerificationRequired, login_with_credentials
+from muse_login import start_login
 from store import Store, account_expiry, min_expiry
 from generation_timing import QueuePolicy, QueueSettings, TaskTiming
 from proxy import normalize_server, request_proxy_context, split_proxy_url
@@ -2708,43 +2708,174 @@ def update_cookies(aid: str, payload: dict = Body(...), _=Depends(auth)):
             "expires_at": acc.get("expires_at")}
 
 
+# ------------------------- Pending OTP logins -------------------------
+# Step 1 of the login drives the browser to muse.ai's verification-code
+# step and keeps the page open under a random session id; step 2 fills
+# the code into that SAME page. The store is in-memory only: a server
+# restart drops every pending login, and step 2 then returns the same
+# clear "start again" error as an expired session — never a crash.
+PENDING_LOGIN_TTL = 600  # seconds; an unentered code goes stale in 10 minutes
+_PENDING_LOGINS: dict[str, dict] = {}
+_PENDING_LOGINS_LOCK = threading.Lock()
+
+
+def _pending_login_sweep() -> int:
+    """Close and drop pending logins older than PENDING_LOGIN_TTL."""
+    now = int(time.time())
+    expired = []
+    with _PENDING_LOGINS_LOCK:
+        for sid, rec in list(_PENDING_LOGINS.items()):
+            if now - rec["created_at"] > PENDING_LOGIN_TTL:
+                expired.append(_PENDING_LOGINS.pop(sid))
+    for rec in expired:
+        try:
+            rec["session"].close()
+        except Exception:
+            pass
+    return len(expired)
+
+
+def _pending_login_put(aid: str, session) -> str:
+    """Register a pending login; one per account — a new step 1 closes
+    and replaces any older pending login for the same account."""
+    _pending_login_sweep()
+    sid = uuid.uuid4().hex
+    replaced = []
+    with _PENDING_LOGINS_LOCK:
+        for old_sid, rec in list(_PENDING_LOGINS.items()):
+            if rec["aid"] == aid:
+                replaced.append(_PENDING_LOGINS.pop(old_sid))
+        _PENDING_LOGINS[sid] = {"session": session, "aid": aid,
+                                "created_at": int(time.time())}
+    for rec in replaced:
+        try:
+            rec["session"].close()
+        except Exception:
+            pass
+    return sid
+
+
+def _pending_login_take(sid: str, aid: str | None = None):
+    """Remove and return the pending login for sid, or None when unknown,
+    expired, or (when aid is given) bound to another account. A rejected
+    take leaves the session pending. A restart drops every pending login,
+    so after one the id is simply unknown."""
+    _pending_login_sweep()
+    with _PENDING_LOGINS_LOCK:
+        rec = _PENDING_LOGINS.get(sid)
+        if rec is None:
+            return None
+        if aid is not None and rec["aid"] != aid:
+            return None
+        return _PENDING_LOGINS.pop(sid)
+
+
 @app.post("/admin/accounts/{aid}/login")
 async def login_account(aid: str, payload: dict = Body(...), _=Depends(auth)):
-    """Log in to muse.ai with email + password and refresh this account's cookies.
+    """Log in to muse.ai and refresh this account's cookies — two-step OTP flow.
 
-    The password is only used for this one login attempt: it is never
-    stored, logged, or returned. If muse.ai asks for a verification code,
-    the response is {"ok": false, "needs_code": true, ...} and the client
-    retries with the code. The login runs in a disposable isolated browser
-    context using the account's proxy when it has one, else CFG.login_proxy.
+    muse.ai's login is identifier-first and usually asks for a
+    verification code (SMS/email) instead of a password, so the password
+    is optional. Step 1: {email, password?} drives the login to the code
+    step and returns {"ok": false, "needs_code": true,
+    "login_session": "<id>"}; the browser page stays open on the server
+    under that session id. Step 2: {login_session, code} fills the code
+    into the SAME page and completes the login — the code never goes to
+    a fresh login, where muse.ai would treat it as a new attempt and
+    reject the old code. Pending sessions live at most 10 minutes; an
+    unknown or expired session id returns a clear "start again" error.
+
+    Email, password and code are only used for this one login attempt:
+    never stored, logged, or returned. The login runs in a disposable
+    isolated browser context using the account's proxy when it has one,
+    else CFG.login_proxy.
     """
     acc = store.get_account(aid)
     if not acc:
         raise HTTPException(404, "Account not found")
+    sid = (payload.get("login_session") or "").strip() or None
+    if sid:
+        return await _login_step2(aid, sid, payload)
     email = (payload.get("email") or "").strip()
     password = payload.get("password") or ""
-    code = (payload.get("code") or "").strip() or None
-    if not email or not password:
-        raise HTTPException(400, "Email and password are required")
+    if not email:
+        raise HTTPException(400, "Email is required")
 
     def _probe():
         with GEN_LOCK, _account_operation(aid) as account:
             proxy = _account_proxy(account)
-            return login_with_credentials(
-                engine, email, password, proxy=proxy,
-                fallback_proxy=CFG.login_proxy, code=code)
+            session = start_login(engine, email, password or None,
+                                  proxy=proxy, fallback_proxy=CFG.login_proxy)
+            try:
+                status, fresh = session.advance()
+            except Exception:
+                session.close()
+                raise
+            return session, status, fresh
 
     try:
-        fresh = await asyncio.to_thread(_probe)
+        session, status, fresh = await asyncio.to_thread(_probe)
     except HTTPException:
         raise
-    except LoginVerificationRequired as exc:
-        return JSONResponse({"ok": False, "needs_code": True,
-                             "message": str(exc)[:300]}, status_code=200)
     except (MuseAuthError, MuseProxyError, MuseGenerationError) as exc:
         return JSONResponse({"ok": False, "error": str(exc)[:300]}, status_code=502)
     except Exception as exc:  # noqa: BLE001
         return JSONResponse({"ok": False, "error": str(exc)[:300]}, status_code=502)
+    if status == "cookies":
+        session.close()
+        return _login_success(aid, fresh)
+    # muse.ai waits for a verification code: keep the page open under a
+    # session id so the code goes to this same login attempt.
+    new_sid = _pending_login_put(aid, session)
+    return {"ok": False, "needs_code": True, "login_session": new_sid,
+            "message": "muse.ai sent a verification code by SMS or email; enter it to finish the login"}
+
+
+async def _login_step2(aid: str, sid: str, payload: dict):
+    """Complete a pending OTP login: fill the code into the same page
+    that step 1 left open. The session is taken out of the store first,
+    so it is closed on every path below — success, failure, or a code
+    step that still waits (in which case it is re-registered under a
+    fresh session id for another try)."""
+    code = (payload.get("code") or "").strip() or None
+    if not code:
+        raise HTTPException(400, "Verification code is required")
+    rec = _pending_login_take(sid, aid)
+    if not rec:
+        return JSONResponse(
+            {"ok": False,
+             "error": "This login session expired or is unknown; start again from the email step"},
+            status_code=410)
+    session = rec["session"]
+
+    def _probe():
+        with GEN_LOCK, _account_operation(aid) as account:
+            return session.advance(code=code)
+
+    try:
+        status, fresh = await asyncio.to_thread(_probe)
+    except HTTPException:
+        session.close()
+        raise
+    except (MuseAuthError, MuseProxyError, MuseGenerationError) as exc:
+        session.close()
+        return JSONResponse({"ok": False, "error": str(exc)[:300]}, status_code=502)
+    except Exception as exc:  # noqa: BLE001
+        session.close()
+        return JSONResponse({"ok": False, "error": str(exc)[:300]}, status_code=502)
+    if status == "cookies":
+        session.close()
+        return _login_success(aid, fresh)
+    # muse.ai still waits for a code (the submitted one did not advance
+    # the flow but was not rejected either): keep the same page pending
+    # for another code, under a fresh session id.
+    new_sid = _pending_login_put(aid, session)
+    return {"ok": False, "needs_code": True, "login_session": new_sid,
+            "message": "muse.ai still waits for a verification code; enter the new code"}
+
+
+def _login_success(aid: str, fresh: dict):
+    """Persist fresh cookies from a completed login."""
     cookies = fresh.get("cookies") or {}
     if "hatch_sess" not in cookies:
         return JSONResponse(

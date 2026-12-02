@@ -734,7 +734,7 @@ t = requests.post(<span class="s">"BASE/v1/videos"</span>, json={<span class="s"
           <tr><td class="mono">POST</td><td class="mono">/admin/accounts/{id}/test</td><td>Verify the session for real (also refreshes quota)</td></tr>
           <tr><td class="mono">POST</td><td class="mono">/admin/accounts/{id}/quota</td><td>Read this account's remaining quota live</td></tr>
           <tr><td class="mono">POST</td><td class="mono">/admin/accounts/{id}/cookies</td><td>Update this account's cookies</td></tr>
-          <tr><td class="mono">POST</td><td class="mono">/admin/accounts/{id}/login</td><td>Log in with email + password (and verification code if asked) and refresh this account's cookies</td></tr>
+          <tr><td class="mono">POST</td><td class="mono">/admin/accounts/{id}/login</td><td>Log in with email (OTP verification code, password only if asked) and refresh this account's cookies</td></tr>
           <tr><td class="mono">POST</td><td class="mono">/admin/backup</td><td>Back up the current data to B2 as a new bundle (manual)</td></tr>
           <tr><td class="mono">POST</td><td class="mono">/admin/restore</td><td>Restore the latest B2 bundle onto this server (manual)</td></tr>
           <tr><td class="mono">GET</td><td class="mono">/admin/tasks</td><td>Tasks</td></tr>
@@ -844,20 +844,22 @@ t = requests.post(<span class="s">"BASE/v1/videos"</span>, json={<span class="s"
 <dialog id="loginDialog" class="proxy-dialog" aria-labelledby="loginTitle" aria-describedby="loginHelp">
   <form id="loginForm">
     <h2 id="loginTitle">Log in to update cookies</h2>
-    <p class="hint" id="loginHelp">The server logs in to muse.ai with this account and refreshes its cookies. The password is only used for this one login and is never stored. If muse.ai asks for a verification code, enter it below and log in again.</p>
-    <label for="loginEmail">muse.ai email</label>
-    <input id="loginEmail" type="email" autocomplete="username" spellcheck="false" placeholder="name@example.com">
-    <label for="loginPassword">muse.ai password</label>
-    <input id="loginPassword" type="password" autocomplete="current-password">
-    <div id="loginCodeRow" hidden>
+    <p class="hint" id="loginHelp">The server logs in to muse.ai with this account and refreshes its cookies. muse.ai usually sends a verification code (OTP) instead of asking for a password. The email, password and code are only used for this one login and are never stored.</p>
+    <div id="loginStep1">
+      <label for="loginEmail">muse.ai email</label>
+      <input id="loginEmail" type="email" autocomplete="username" spellcheck="false" placeholder="name@example.com">
+      <label for="loginPassword">muse.ai password (only if asked)</label>
+      <input id="loginPassword" type="password" autocomplete="current-password">
+    </div>
+    <div id="loginStep2" hidden>
       <label for="loginCode">Verification code</label>
       <input id="loginCode" type="text" autocomplete="one-time-code" inputmode="numeric" spellcheck="false" placeholder="6-digit code from SMS or email">
-      <p class="hint">muse.ai sent a verification code by SMS or email. Enter it and log in again with the same email and password.</p>
+      <p class="hint">muse.ai sent a verification code by SMS or email. Enter it to finish the login — the code goes to the same login session, so do not start over.</p>
     </div>
     <div id="loginError" role="alert"></div>
     <div class="proxy-actions">
       <button type="button" class="ghost" onclick="$('loginDialog').close()">Cancel</button>
-      <button type="submit" id="loginSubmit">Log in</button>
+      <button type="submit" id="loginSubmit">Send code</button>
     </div>
   </form>
 </dialog>
@@ -1173,15 +1175,17 @@ const I18N_EN = {
   "Update cookies": "Update cookies",
   "Login to update": "Login to update",
   "Log in to update cookies": "Log in to update cookies",
-  "The server logs in to muse.ai with this account and refreshes its cookies. The password is only used for this one login and is never stored. If muse.ai asks for a verification code, enter it below and log in again.": "The server logs in to muse.ai with this account and refreshes its cookies. The password is only used for this one login and is never stored. If muse.ai asks for a verification code, enter it below and log in again.",
+  "The server logs in to muse.ai with this account and refreshes its cookies. muse.ai usually sends a verification code (OTP) instead of asking for a password. The email, password and code are only used for this one login and are never stored.": "The server logs in to muse.ai with this account and refreshes its cookies. muse.ai usually sends a verification code (OTP) instead of asking for a password. The email, password and code are only used for this one login and are never stored.",
   "muse.ai email": "muse.ai email",
-  "muse.ai password": "muse.ai password",
+  "muse.ai password (only if asked)": "muse.ai password (only if asked)",
   "Verification code": "Verification code",
   "6-digit code from SMS or email": "6-digit code from SMS or email",
-  "muse.ai sent a verification code by SMS or email. Enter it and log in again with the same email and password.": "muse.ai sent a verification code by SMS or email. Enter it and log in again with the same email and password.",
-  "Log in": "Log in",
-  "Enter the muse.ai email and password.": "Enter the muse.ai email and password.",
-  "muse.ai asked for a verification code — enter it and log in again.": "muse.ai asked for a verification code — enter it and log in again.",
+  "muse.ai sent a verification code by SMS or email. Enter it to finish the login — the code goes to the same login session, so do not start over.": "muse.ai sent a verification code by SMS or email. Enter it to finish the login — the code goes to the same login session, so do not start over.",
+  "Send code": "Send code",
+  "Verify & update": "Verify & update",
+  "Enter the muse.ai email.": "Enter the muse.ai email.",
+  "Enter the verification code.": "Enter the verification code.",
+  "muse.ai asked for a verification code — enter it below.": "muse.ai asked for a verification code — enter it below.",
   "↓ Pull from B2": "↓ Pull from B2",
   "↑ Push to B2": "↑ Push to B2",
   "Pull the latest backup from B2? This replaces the current accounts and config on this server with the B2 copy.": "Pull the latest backup from B2? This replaces the current accounts and config on this server with the B2 copy.",
@@ -2151,12 +2155,16 @@ async function updateCookies(id){
 }
 
 let loginAccountId = null;
+let loginSessionId = null;
 let loginBusy = false;
 function openLogin(id){
   loginAccountId = id;
+  loginSessionId = null;
   loginBusy = false;
   $('loginForm').reset();
-  $('loginCodeRow').hidden = true;
+  $('loginStep1').hidden = false;
+  $('loginStep2').hidden = true;
+  $('loginSubmit').textContent = 'Send code';
   $('loginError').textContent = '';
   $('loginSubmit').disabled = false;
   $('loginDialog').showModal();
@@ -2165,39 +2173,69 @@ function openLogin(id){
 $('loginDialog').addEventListener('close', () => {
   // Never leave credentials in the form after the dialog closes.
   $('loginForm').reset();
-  $('loginCodeRow').hidden = true;
+  $('loginStep1').hidden = false;
+  $('loginStep2').hidden = true;
+  $('loginSubmit').textContent = 'Send code';
   $('loginError').textContent = '';
   loginAccountId = null;
+  loginSessionId = null;
   loginBusy = false;
 });
 $('loginForm').addEventListener('submit', async event => {
   event.preventDefault();
   const id = loginAccountId;
   if (!id || loginBusy) return;
-  const email = $('loginEmail').value.trim();
-  const password = $('loginPassword').value;
-  const code = $('loginCode').value.trim();
-  if (!email || !password){
-    $('loginError').textContent = 'Enter the muse.ai email and password.';
-    return;
-  }
   loginBusy = true;
   $('loginSubmit').disabled = true;
   $('loginError').textContent = '';
   try{
-    const body = {email, password};
-    if (code) body.code = code;
-    const r = await api(`/admin/accounts/${id}/login`, {method:'POST', body: JSON.stringify(body)});
+    let r;
+    if (loginSessionId){
+      // Step 2: the code goes to the SAME login session step 1 opened —
+      // never a fresh login, or muse.ai rejects the old code.
+      const code = $('loginCode').value.trim();
+      if (!code){
+        $('loginError').textContent = 'Enter the verification code.';
+        return;
+      }
+      r = await api(`/admin/accounts/${id}/login`, {method:'POST', body: JSON.stringify({login_session: loginSessionId, code})});
+    } else {
+      // Step 1: email is required; the password is only sent when the
+      // user entered one (muse.ai usually asks for a code, not a password).
+      const email = $('loginEmail').value.trim();
+      const password = $('loginPassword').value;
+      if (!email){
+        $('loginError').textContent = 'Enter the muse.ai email.';
+        return;
+      }
+      const body = {email};
+      if (password) body.password = password;
+      r = await api(`/admin/accounts/${id}/login`, {method:'POST', body: JSON.stringify(body)});
+    }
     if (r.needs_code){
-      $('loginCodeRow').hidden = false;
-      $('loginError').textContent = r.message || 'muse.ai asked for a verification code — enter it and log in again.';
+      // Step 1 reached the code step (or step 2 needs another code):
+      // keep the same pending session and show the OTP field.
+      loginSessionId = r.login_session || loginSessionId;
+      $('loginStep1').hidden = true;
+      $('loginStep2').hidden = false;
+      $('loginSubmit').textContent = 'Verify & update';
+      $('loginError').textContent = r.message || 'muse.ai asked for a verification code — enter it below.';
       $('loginCode').focus();
       return;
     }
     toast(`Cookies updated via login (${r.cookie_count})`, 'ok');
     $('loginDialog').close();
     loadPool();
-  }catch(e){ $('loginError').textContent = 'Login failed: ' + e.message; }
+  }catch(e){
+    // An expired session means the pending login is gone: reset to step 1.
+    if (/expired|start again/i.test(e.message || '')){
+      loginSessionId = null;
+      $('loginStep1').hidden = false;
+      $('loginStep2').hidden = true;
+      $('loginSubmit').textContent = 'Send code';
+    }
+    $('loginError').textContent = 'Login failed: ' + e.message;
+  }
   finally { loginBusy = false; $('loginSubmit').disabled = false; }
 });
 

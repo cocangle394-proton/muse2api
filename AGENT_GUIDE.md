@@ -278,19 +278,28 @@ or expired:
 ### Updating cookies by logging in (no extension, no paste)
 
 An account's cookies can also be refreshed from the admin UI: in the
-Account Pool tab, "Login to update" opens a dialog for the account's
-muse.ai email + password; the server logs in to muse.ai in headless
+Account Pool tab, "Login to update" opens a two-step OTP dialog for
+the account's muse.ai email. muse.ai's login is identifier-first and
+usually sends a verification code (OTP, SMS/email) instead of asking
+for a password, so the password field is optional (only used if a
+password step appears). The server logs in to muse.ai in headless
 Chromium (isolated browser context) and stores the fresh cookies.
-Endpoint: `POST /admin/accounts/{id}/login`
-`{email, password}` (+ optional `{code}` if muse.ai asks for a
-verification code). Success returns
-`{ok: true, id, cookie_count, expires_at}` and stores the cookies with
-the note "Cookies updated via login". If muse.ai asks for a code, the
-endpoint returns `{"ok": false, "needs_code": true, "message": ...}`
-and the dialog asks for the code; a captcha / human-verification step
-or wrong credentials returns a 502 with a clear message instead of
-hanging. The password is only used for that one login: never stored,
-logged, or returned.
+Endpoint: `POST /admin/accounts/{id}/login`.
+Step 1 `{email, password?}` drives the login to the code step and
+returns `{"ok": false, "needs_code": true, "login_session": "<id>"}`;
+the browser page stays open on the server under that session id.
+Step 2 `{login_session, code}` fills the code into the SAME page and
+completes the login. The code never goes to a fresh login — the first
+version did that, closed the page between the steps, and muse.ai
+rejected the old code as a new attempt. Pending sessions live at most
+10 minutes (one per account; a new step 1 replaces the old one), and an
+unknown/expired session id returns HTTP 410 "start again from the
+email step" — a server restart drops pending sessions the same way.
+Success returns `{ok: true, id, cookie_count, expires_at}` and stores
+the cookies with the note "Cookies updated via login". A captcha /
+human-verification step or wrong credentials returns a 502 with a
+clear message instead of hanging. Email, password and code are only
+used for that one login: never stored, logged, or returned.
 
 Egress: the login uses the account's configured proxy when it has one,
 otherwise `MUSE2API_LOGIN_PROXY` (default
@@ -300,11 +309,15 @@ direct route to muse.ai the login fails with a clear proxy error until
 a working proxy is set — either per-account, or via the env var. On a
 host with direct muse.ai access (e.g. Colab) set `MUSE2API_LOGIN_PROXY`
 to an empty value to log in directly with no proxy.
-Driver: `muse_login.py` (`login_with_credentials`); its selectors are
-best-effort from public guides (identifier-first Meta Account flow:
+Driver: `muse_login.py` (`LoginSession` / `start_login`); its selectors
+are best-effort from public guides (identifier-first Meta Account flow:
 email/phone → Continue → password or verification code), NOT verified
-against the live login page. Tests: `tests/test_login_update_cookies.py`
-(driver stubbed; no live login — the owner tests it from the admin UI).
+against the live login page — the identifier → code shape was verified
+live on 2026-12-02, but the password step and the success path
+(hatch_sess extraction) still need the owner's real login to confirm.
+Tests: `tests/test_login_update_cookies.py` (session stubbed, plus the
+real `LoginSession.advance()` against a scripted fake page; no live
+login — the owner tests it from the admin UI).
 
 ### Manual B2 backup / restore buttons (on-demand, no cron)
 
