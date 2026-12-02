@@ -16,6 +16,8 @@ Admin (account-pool management UI at GET /):
   POST   /admin/accounts/{id}/test  (actually opens muse.ai to verify the session is valid)
   POST   /admin/accounts/{id}/relogin
   POST   /admin/accounts/{id}/login  (log in with email + password and refresh the cookies)
+  POST   /admin/backup  (manual backup: upload the current data to B2 as a new bundle)
+  POST   /admin/restore  (manual restore: pull the latest B2 bundle onto this server)
   GET    /admin/tasks               (task records)
   DELETE /admin/tasks/{id}  |  POST /admin/tasks/clear
   GET    /admin/media  |  POST /admin/media/delete  |  DELETE /admin/media/{name}
@@ -39,7 +41,9 @@ import logging
 import os
 import re
 import queue
+import shutil
 import subprocess
+import tempfile
 import threading
 import time
 import uuid
@@ -597,6 +601,149 @@ async def setup_restore(payload: dict = Body(...)):
         _reload_after_restore()
         return {"ok": True, "accounts": result["accounts"],
                 "bundle": result["bundle"]}
+    finally:
+        _SETUP_LOCK.release()
+
+
+# ------------------------- Manual B2 backup / restore -------------------------
+# On-demand replacements for the (disabled) auto-backup cron: the admin UI
+# offers "Push to B2" / "Pull from B2" next to "Keep all accounts alive
+# now". Both run the stock scripts/muse2api-data.sh — the same code the
+# wizard restore and the VM backup wrapper use — and neither stops the
+# server: the stock backup only stops the Docker container when it is
+# actually running, and on a uvicorn/Colab host it is not.
+def _b2_configured() -> bool:
+    """B2 is configured when scripts/.env.storage exists (written by the
+    first-run setup). Without it there are no credentials to back up or
+    restore with."""
+    return os.path.isfile(os.path.join(BASE_DIR, "scripts", ".env.storage"))
+
+
+def _b2_storage_secrets() -> list[str]:
+    """B2 values from scripts/.env.storage, for scrubbing only — never
+    returned or logged."""
+    secrets = []
+    try:
+        with open(os.path.join(BASE_DIR, "scripts", ".env.storage"),
+                  encoding="utf-8") as f:
+            for ln in f.read().splitlines():
+                if "=" in ln:
+                    v = ln.split("=", 1)[1].strip()
+                    if v:
+                        secrets.append(v)
+    except OSError:
+        pass
+    return secrets
+
+
+def _b2_env() -> tuple[dict, object]:
+    """Subprocess env for the stock script: the persistent bin dir first
+    (rclone/age/docker shim on the Muse VM), the 5 egress CA vars unset
+    so rclone works. Returns (env, cleanup) — cleanup removes a docker
+    shim temp dir when one was created."""
+    env = dict(os.environ)
+    home_bin = os.path.join(os.path.expanduser("~"), "workspace", "bin")
+    if os.path.isdir(home_bin):
+        env["PATH"] = home_bin + os.pathsep + env.get("PATH", "")
+    for var in _SETUP_CA_VARS:
+        env.pop(var, None)
+    cleanup = lambda: None  # noqa: E731
+    if not shutil.which("docker", path=env.get("PATH", "")):
+        # The stock backup dies when `docker` is missing, even though it
+        # only uses it to stop a container that is not running on a
+        # uvicorn/Colab host. Provide the same no-op shim the VM backup
+        # wrapper uses (docker ps -> no containers, compose -> no-op).
+        shim_dir = tempfile.mkdtemp(prefix="muse2api-docker-shim.")
+        shim = os.path.join(shim_dir, "docker")
+        with open(shim, "w", encoding="utf-8") as f:
+            f.write("#!/bin/sh\n# No-op docker shim for muse2api-data.sh on a host without Docker.\n"
+                    "# `docker ps` reports no containers; `docker compose ...` succeeds silently.\n"
+                    "case \"${1:-}\" in ps|compose) exit 0;; *) exit 0;; esac\n")
+        os.chmod(shim, 0o755)
+        env["PATH"] = shim_dir + os.pathsep + env.get("PATH", "")
+        cleanup = lambda: shutil.rmtree(shim_dir, ignore_errors=True)  # noqa: E731
+    return env, cleanup
+
+
+def _run_b2_script(args: list[str], timeout: int = 600) -> subprocess.CompletedProcess:
+    """Run the stock script with the B2 env; returns the completed process."""
+    script = os.path.join(BASE_DIR, "scripts", "muse2api-data.sh")
+    env, cleanup = _b2_env()
+    try:
+        return subprocess.run(["bash", script, *args], capture_output=True,
+                              text=True, timeout=timeout, env=env, cwd=BASE_DIR)
+    finally:
+        cleanup()
+
+
+@app.post("/admin/backup")
+async def manual_backup(_=Depends(auth)):
+    """Manual backup: upload the current local data to B2 as a new bundle.
+    Same scope as the stock backup (config/system data only: .env,
+    data/accounts.json, data/mail_accounts.txt, data/generation-queue.json);
+    never stops the server."""
+    if not _SETUP_LOCK.acquire(blocking=False):
+        raise HTTPException(409, "A backup/restore job is already in progress")
+    try:
+        if not _b2_configured():
+            raise HTTPException(
+                409, "B2 is not configured on this server — run the first-run "
+                     "setup first (enter the 4 B2 values)")
+        secrets = _b2_storage_secrets()
+        try:
+            r = await asyncio.to_thread(_run_b2_script, ["backup"])
+        except subprocess.TimeoutExpired:
+            raise HTTPException(500, "Backup timed out")
+        out = (r.stdout or "") + "\n" + (r.stderr or "")
+        if r.returncode != 0:
+            raise HTTPException(
+                500, _scrub(out.strip()[-2000:], secrets) or "backup failed")
+        m = re.search(r"bundle:\s*(\S+)", out)
+        return {"ok": True, "bundle": m.group(1) if m else None}
+    finally:
+        _SETUP_LOCK.release()
+
+
+@app.post("/admin/restore")
+async def manual_restore(_=Depends(auth)):
+    """Manual restore: pull the latest B2 bundle and restore it onto this
+    server (replaces the local .env, data/accounts.json,
+    data/mail_accounts.txt and data/generation-queue.json). The API key may
+    change to the restored key: the key + accounts are hot-reloaded the
+    same way the wizard does, and the response tells the user to log in
+    again with the restored key."""
+    if not _SETUP_LOCK.acquire(blocking=False):
+        raise HTTPException(409, "A backup/restore job is already in progress")
+    try:
+        if not _b2_configured():
+            raise HTTPException(
+                409, "B2 is not configured on this server — run the first-run "
+                     "setup first (enter the 4 B2 values)")
+        secrets = _b2_storage_secrets()
+        try:
+            r = await asyncio.to_thread(_run_b2_script, ["restore"])
+        except subprocess.TimeoutExpired:
+            raise HTTPException(500, "Restore timed out")
+        out = (r.stdout or "") + "\n" + (r.stderr or "")
+        if r.returncode != 0:
+            msg = _scrub(out.strip()[-2000:], secrets) or "restore failed"
+            # Stock-script quirk: with bad credentials, `rclone lsf`
+            # fails inside a command substitution under `set -e`, so
+            # restore dies right after "picking the latest backup"
+            # without saying why. Say it plainly instead.
+            if "restoring bundle:" not in out and "picking the latest backup" in out:
+                msg += (" (could not list backups — check the B2 endpoint/key, "
+                        "or no backup exists yet)")
+            raise HTTPException(500, msg)
+        m = re.search(r"restoring bundle:\s*(\S+)", out)
+        bundle = m.group(1) if m else None
+        count = _accounts_count()
+        if count == 0:
+            raise HTTPException(500, "Restore finished but no accounts were restored")
+        _reload_after_restore()
+        return {"ok": True, "accounts": count, "bundle": bundle,
+                "message": "Restored from B2. The API key may have changed "
+                           "to the restored key — log in again with the restored key."}
     finally:
         _SETUP_LOCK.release()
 

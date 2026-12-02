@@ -297,12 +297,42 @@ otherwise `MUSE2API_LOGIN_PROXY` (default
 `socks5://100.87.63.38:1080`). **That default proxy was down on
 2026-12-02** (its host left the tailnet), so on a machine without a
 direct route to muse.ai the login fails with a clear proxy error until
-a working proxy is set — either per-account, or via the env var.
+a working proxy is set — either per-account, or via the env var. On a
+host with direct muse.ai access (e.g. Colab) set `MUSE2API_LOGIN_PROXY`
+to an empty value to log in directly with no proxy.
 Driver: `muse_login.py` (`login_with_credentials`); its selectors are
 best-effort from public guides (identifier-first Meta Account flow:
 email/phone → Continue → password or verification code), NOT verified
 against the live login page. Tests: `tests/test_login_update_cookies.py`
 (driver stubbed; no live login — the owner tests it from the admin UI).
+
+### Manual B2 backup / restore buttons (on-demand, no cron)
+
+The auto-backup cron was DISABLED by Shin's decision on 2026-12-02;
+the replacement is two manual buttons in the Account Pool card header,
+next to "Keep all accounts alive now": "Push to B2" and "Pull from B2".
+Endpoints: `POST /admin/backup` (uploads the current data as a new
+bundle, returns `{ok, bundle}`) and `POST /admin/restore` (pulls the
+latest bundle, returns `{ok, accounts, bundle, message}`). Same scope
+as the wizard restore and the stock backup: `.env`,
+`data/accounts.json`, `data/mail_accounts.txt`,
+`data/generation-queue.json` only — never tasks/media/downloads.
+Neither endpoint stops the server (the stock backup only stops the
+Docker container when it is actually running). "Pull" asks for
+confirmation in the UI first ("this replaces the current
+accounts/config on this server with the B2 copy"); both buttons are
+disabled while a job runs, and a second B2 job returns 409. After a
+successful pull the API key may change to the restored key — the key +
+accounts are hot-reloaded the wizard way (`_reload_after_restore`),
+and the response/UI tells the user to log in again with the restored
+key. If B2 is not configured (no `scripts/.env.storage`) both endpoints
+return 409 telling the user to run the first-run setup first. The
+endpoints run the stock `scripts/muse2api-data.sh` via `_run_b2_script`
+with the wizard's env (persistent `~/workspace/bin` first, the 5 egress
+CA vars unset); on a host without Docker a no-op `docker` shim is
+created in a temp dir so the stock script's `docker` check passes.
+Tests: `tests/test_b2_manual_backup.py` (script stubbed; real
+backup+restore against a local rclone remote in `~/workspace/b2-verify.py`).
 
 ## 11. Known bugs and workarounds (as of 2026-11-27)
 

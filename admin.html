@@ -407,6 +407,8 @@
         </div>
         <div style="display:flex;gap:8px">
           <button class="secondary" id="btnKeepaliveAll" onclick="keepaliveAll()" style="font-size:12px;padding:6px 14px">⚡ Keep all accounts alive now</button>
+          <button class="secondary" id="btnPullB2" onclick="pullFromB2()" style="font-size:12px;padding:6px 14px">↓ Pull from B2</button>
+          <button class="secondary" id="btnPushB2" onclick="pushToB2()" style="font-size:12px;padding:6px 14px">↑ Push to B2</button>
         </div>
       </div>
       <div class="hint" data-i18n="keepalive-hint">The system has enabled <b>silent keep-alive every 30 minutes in the background</b> and <b>fair multi-account rotation (LRU)</b>; "Test" really opens muse.ai to verify the session.</div>
@@ -733,6 +735,8 @@ t = requests.post(<span class="s">"BASE/v1/videos"</span>, json={<span class="s"
           <tr><td class="mono">POST</td><td class="mono">/admin/accounts/{id}/quota</td><td>Read this account's remaining quota live</td></tr>
           <tr><td class="mono">POST</td><td class="mono">/admin/accounts/{id}/cookies</td><td>Update this account's cookies</td></tr>
           <tr><td class="mono">POST</td><td class="mono">/admin/accounts/{id}/login</td><td>Log in with email + password (and verification code if asked) and refresh this account's cookies</td></tr>
+          <tr><td class="mono">POST</td><td class="mono">/admin/backup</td><td>Back up the current data to B2 as a new bundle (manual)</td></tr>
+          <tr><td class="mono">POST</td><td class="mono">/admin/restore</td><td>Restore the latest B2 bundle onto this server (manual)</td></tr>
           <tr><td class="mono">GET</td><td class="mono">/admin/tasks</td><td>Tasks</td></tr>
           <tr><td class="mono">GET</td><td class="mono">/admin/media</td><td>Media library list</td></tr>
           <tr><td class="mono">POST</td><td class="mono">/admin/media/delete</td><td>Delete media files in batch</td></tr>
@@ -1178,6 +1182,13 @@ const I18N_EN = {
   "Log in": "Log in",
   "Enter the muse.ai email and password.": "Enter the muse.ai email and password.",
   "muse.ai asked for a verification code — enter it and log in again.": "muse.ai asked for a verification code — enter it and log in again.",
+  "↓ Pull from B2": "↓ Pull from B2",
+  "↑ Push to B2": "↑ Push to B2",
+  "Pull the latest backup from B2? This replaces the current accounts and config on this server with the B2 copy.": "Pull the latest backup from B2? This replaces the current accounts and config on this server with the B2 copy.",
+  "Pushing to B2…": "Pushing to B2…",
+  "Pulling from B2…": "Pulling from B2…",
+  "Uploading the current data to B2…": "Uploading the current data to B2…",
+  "Pulling the latest backup from B2…": "Pulling the latest backup from B2…",
   "Delete": "Delete",
   "🔑 Enter the API Key in the top-right corner and click \"Save\" first": "🔑 Enter the API Key in the top-right corner and click \"Save\" first",
   "Please paste a cookie first": "Please paste a cookie first",
@@ -2070,6 +2081,47 @@ async function keepaliveAll(){
   }catch(e){ toast('Keep-alive failed: ' + e.message, 'bad'); }
   finally{
     if (btn) { btn.disabled = false; btn.innerText = '⚡ Keep all accounts alive now'; }
+  }
+}
+
+let b2Busy = false;
+function setB2Buttons(busy){
+  b2Busy = busy;
+  for (const id of ['btnPullB2', 'btnPushB2']){
+    const b = $(id);
+    if (b) b.disabled = busy;
+  }
+}
+async function pushToB2(){
+  if (b2Busy) return;
+  setB2Buttons(true);
+  const btn = $('btnPushB2');
+  if (btn) btn.innerText = 'Pushing to B2…';
+  toast('Uploading the current data to B2…', 'warn');
+  try{
+    const r = await api('/admin/backup', {method:'POST'});
+    toast(`✓ Backed up to B2: ${r.bundle || 'new bundle'}`, 'ok');
+  }catch(e){ toast('Push to B2 failed: ' + e.message, 'bad'); }
+  finally{
+    setB2Buttons(false);
+    if (btn) btn.innerText = '↑ Push to B2';
+  }
+}
+async function pullFromB2(){
+  if (b2Busy) return;
+  if (!confirm('Pull the latest backup from B2? This replaces the current accounts and config on this server with the B2 copy.')) return;
+  setB2Buttons(true);
+  const btn = $('btnPullB2');
+  if (btn) btn.innerText = 'Pulling from B2…';
+  toast('Pulling the latest backup from B2…', 'warn');
+  try{
+    const r = await api('/admin/restore', {method:'POST'});
+    toast(`✓ Restored ${r.accounts} account(s) from B2 (${r.bundle || 'latest bundle'}). ${r.message || ''}`, 'ok');
+    loadPool();
+  }catch(e){ toast('Pull from B2 failed: ' + e.message, 'bad'); }
+  finally{
+    setB2Buttons(false);
+    if (btn) btn.innerText = '↓ Pull from B2';
   }
 }
 
