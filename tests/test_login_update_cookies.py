@@ -12,7 +12,9 @@ import json
 import logging
 import os
 import re
+import shutil
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import threading
@@ -149,17 +151,31 @@ class FakePage:
     without advancing (a reload on that exact step — the identifier step
     consumes every stuck_click, so a code-step wipe needs this)."""
 
-    def __init__(self, states, stuck_clicks=0, sticky_value=False, wipe_on_clicks=None):
+    def __init__(self, states, stuck_clicks=0, sticky_value=False, wipe_on_clicks=None,
+                 code_fill_error=False, setter_fill_error=False, value_error=False):
         self.states = states
         self.idx = 0
         self.value = ""
         self.stuck_clicks = stuck_clicks
         self.sticky_value = sticky_value
         self.wipe_on_clicks = set(wipe_on_clicks or ())
+        # Simulate a JS exception in the page: CDP returns a truthy
+        # error object for the expression instead of a value. The driver
+        # must treat that as a failure, never as a successful fill or
+        # as a field holding a value.
+        self.code_fill_error = code_fill_error
+        self.setter_fill_error = setter_fill_error
+        self.value_error = value_error
         self.fills = []
         self.clicks = 0
         self.sent = []
         self.closed = False
+
+    @staticmethod
+    def _js_error():
+        return {"result": {"type": "object", "subtype": "error",
+                           "description": "SyntaxError: missing ) after argument list"},
+                "exceptionDetails": {"text": "Uncaught"}}
 
     def _state(self):
         st = self.states[min(self.idx, len(self.states) - 1)]
@@ -186,14 +202,20 @@ class FakePage:
         if "return el ? el.value : ''" in expr:  # identifier/password value probe
             return self.value
         if "boxes.map" in expr:  # code value probe
+            if self.value_error:
+                return self._js_error()
             return self.value
         # Any fill: record the value it sets (code fill carries it as
         # `const code = "..."`; identifier/password as setter.call).
         m = re.search(r'const code = "([^"]+)"', expr)
         if m:
+            if self.code_fill_error:
+                return self._js_error()
             self.value = m.group(1)
         else:
             m = re.search(r'setter\.call\(el, "((?:[^"\\]|\\.)*)"', expr)
+            if m and self.setter_fill_error:
+                return self._js_error()
             self.value = json.loads('"' + m.group(1) + '"') if m else "filled"
         self.fills.append(expr)
         return True
@@ -240,6 +262,7 @@ def make_real_session(ml, page, email="a@example.com", password=None):
     sess._identifier_seen_at = None
     sess._password_seen_at = None
     sess._code_submitted_at = None
+    sess._identifier_clicked_at = None
     return sess
 
 
@@ -572,6 +595,148 @@ async def main():
         finally:
             ml.LOGIN_TIMEOUT = 150.0
             ml._STUCK_VALUE_RECLICK_AFTER = 15.0
+
+        # --- The live bug (2026-12-02): a JS SyntaxError in the code-fill
+        # template made the fill silently "succeed" — CDP returns a
+        # truthy error object for a throwing expression, the driver read
+        # it as success, submitted an EMPTY code, and muse.ai rejected
+        # it ("Check what you entered and try again"). The template had
+        # Python-style implicit string concatenation, which is a
+        # SyntaxError in JS ('a' 'b' needs '+' or ',').
+        # 1) Every JS template in muse_login.py must parse as valid JS.
+        node = shutil.which("node")
+        if node:
+            for _name in ("_STATE_JS", "_IDENTIFIER_FINDER", "_PASSWORD_FINDER",
+                          "_CODE_FILL_JS", "_CODE_VALUE_JS", "_CLICK_JS"):
+                _tmpl = getattr(ml, _name)
+                if _tmpl.count("%s") == 2:
+                    _tmpl = _tmpl % ('"000000"', '"000000"')
+                with tempfile.NamedTemporaryFile("w", suffix=".js",
+                                               delete=False) as _f:
+                    _f.write(_tmpl)
+                    _path = _f.name
+                try:
+                    _rc = subprocess.run([node, "--check", _path],
+                                         capture_output=True).returncode
+                finally:
+                    os.unlink(_path)
+                expect(_rc == 0, f"{_name} must be valid JS (node --check failed)")
+        else:
+            print("  (node not available; JS syntax check skipped)")
+
+        # 2) A code fill that returns a JS error object must raise
+        # instead of submitting an empty code.
+        err_page = FakePage([{"identifier": True}, {"code": True}, {"hasChat": True}],
+                            code_fill_error=True)
+        err_sess = make_real_session(ml, err_page)
+        status, _ = err_sess.advance()
+        expect(status == "needs_code", f"expected needs_code, got {status}")
+        try:
+            err_sess.advance(code="123456")
+            expect(False, "a failed code fill must raise")
+        except ml.MuseGenerationError as exc:
+            expect("could not be filled" in str(exc),
+                   f"error must name the fill, got {exc}")
+        expect(err_page.clicks == 1,
+               "a failed fill must not submit anything (only the step-1 "
+               f"Continue may have happened), got {err_page.clicks} clicks")
+        err_sess.close()
+
+        # 3) A code-value probe that returns a non-string (JS error
+        # object) must be treated as empty, so the driver re-fills.
+        val_page = FakePage([{"identifier": True}, {"code": True}, {"hasChat": True}],
+                            value_error=True)
+        val_sess = make_real_session(ml, val_page)
+        status, _ = val_sess.advance()
+        expect(status == "needs_code", f"expected needs_code, got {status}")
+        status, fresh = val_sess.advance(code="123456")
+        expect(status == "cookies", f"expected cookies, got {status}")
+        expect(any("123456" in expr for expr in val_page.fills),
+               "the code must be filled when the value probe fails")
+        val_sess.close()
+
+        # 4) A second Verify with the code already in the field must
+        # submit it again, not return needs_code without clicking (the
+        # old code returned immediately because _code_submitted_at was
+        # reset to None at the top of advance()).
+        ml._CODE_GRACE = 0.01
+        try:
+            page6 = FakePage([{"code": True}, {"code": True}, {"hasChat": True}],
+                             sticky_value=True)
+            sess6 = make_real_session(ml, page6)
+            status, _ = sess6.advance()
+            expect(status == "needs_code", f"expected needs_code, got {status}")
+            status, _ = sess6.advance(code="123456")
+            expect(status == "needs_code",
+                   f"a code that does not advance must return needs_code, got {status}")
+            status, fresh = sess6.advance(code="123456")
+            expect(status == "cookies",
+                   f"a second Verify with the same code must submit it, got {status}")
+            expect(page6.clicks >= 2,
+                   f"the code must be submitted twice, got {page6.clicks} clicks")
+            sess6.close()
+        finally:
+            ml._CODE_GRACE = 10.0
+
+        # 5) An identifier wiped right after Continue must not be
+        # re-filled instantly: the code step usually appears within
+        # seconds, and a second Continue would send a second code and
+        # invalidate the one the user is about to receive.
+        ml._IDENTIFIER_REFILL_GRACE = 5.0
+        ml.LOGIN_TIMEOUT = 2
+        try:
+            page7 = FakePage([{"identifier": True}], wipe_on_clicks={1})
+            sess7 = make_real_session(ml, page7)
+            try:
+                sess7.advance()
+                expect(False, "must time out while waiting for the code step")
+            except ml.MuseGenerationError as exc:
+                expect("did not complete in time" in str(exc),
+                       f"expected the timeout error, got {exc}")
+            expect(page7.clicks == 1,
+                   f"must not re-click Continue inside the refill grace, "
+                   f"got {page7.clicks} clicks")
+            sess7.close()
+        finally:
+            ml._IDENTIFIER_REFILL_GRACE = 5.0
+            ml.LOGIN_TIMEOUT = 150.0
+        # Past the grace the identifier is re-filled as before.
+        ml._IDENTIFIER_REFILL_GRACE = 0.01
+        ml.LOGIN_TIMEOUT = 3
+        try:
+            page8 = FakePage([{"identifier": True}], wipe_on_clicks={1})
+            sess8 = make_real_session(ml, page8)
+            try:
+                sess8.advance()
+                expect(False, "must time out")
+            except ml.MuseGenerationError:
+                pass
+            expect(page8.clicks >= 2,
+                   f"past the grace the identifier must be re-filled, "
+                   f"got {page8.clicks} clicks")
+            sess8.close()
+        finally:
+            ml._IDENTIFIER_REFILL_GRACE = 5.0
+            ml.LOGIN_TIMEOUT = 150.0
+
+        # 6) "rejected" must fire on a genuine wrong-code message but
+        # NOT on the code step's own text (it shows a "Resend code"
+        # link). The pattern is taken from the real _STATE_JS, and the
+        # texts are the live page texts observed on 2026-12-02.
+        _rej = re.search(r"const rejected = /(.+?)/\.test\(lower\)",
+                         ml._STATE_JS, re.S)
+        expect(_rej, "could not extract the rejected pattern from _STATE_JS")
+        _rej_re = re.compile(_rej.group(1))
+        _arrival = ("Enter your code to sign up\n\nTo confirm your account, enter "
+                    "the 6-digit code we sent to wrong@example.com. Resend code\n\n"
+                    "Remember this device\nConfirm")
+        expect(not _rej_re.search(_arrival.lower()),
+               "the code step's own text must not count as rejected")
+        _wrong = ("Enter your code to sign up\n\nTo confirm your account, enter "
+                  "the 6-digit code we sent to wrong@example.com. Resend code\n\n"
+                  "Check what you entered and try again.\n\nRemember this device\nConfirm")
+        expect(_rej_re.search(_wrong.lower()),
+               "a wrong-code message must count as rejected")
 
         root.removeHandler(capture)
         print(f"test_login_update_cookies: {checks} checks passed")

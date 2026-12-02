@@ -27,12 +27,15 @@ it never touches the generation browser's cookies.
 from __future__ import annotations
 
 import json
+import logging
 import re
 import shutil
 import time
 
 from engine import MuseAuthError, MuseGenerationError, MuseProxyError
 from proxy import ensure_proxy_reachable
+
+log = logging.getLogger(__name__)
 
 LOGIN_URL = "https://muse.ai/"
 CHAT_URL = "https://muse.ai/thread/new"
@@ -51,6 +54,12 @@ _CODE_GRACE = 10.0
 # a page reload. (The reload-wipe case is handled by the value checks
 # below; this covers a click that simply did not register.)
 _STUCK_VALUE_RECLICK_AFTER = 15.0
+# After Continue is clicked for the identifier, do not re-fill an empty
+# identifier field for this long: the code step usually appears within
+# a few seconds, and re-submitting the identifier in that window would
+# send a SECOND code and invalidate the one the user is about to
+# receive. If the code step never appears, the field is re-filled
+# after the grace (the click simply did not register).
 
 
 # ---------------- Page probes (all return plain JSON-able values) ----------------
@@ -143,14 +152,12 @@ _PASSWORD_FINDER = """(() => {
 _CODE_FILL_JS = """(function(){
   const vis = e => e && e.getClientRects().length > 0
     && getComputedStyle(e).visibility !== 'hidden' && !e.disabled;
-  const single = [...document.querySelectorAll(
-    'input[autocomplete="one-time-code"],input[inputmode="numeric"],'
-    'input[inputmode="decimal"],input[name*="code" i],input[id*="code" i],'
-    'input[id*="otp" i],input[name*="otp" i]')].find(vis);
+  const single = [...document.querySelectorAll('input[autocomplete="one-time-code"],input[inputmode="numeric"],input[inputmode="decimal"],input[name*="code" i],input[id*="code" i],input[id*="otp" i],input[name*="otp" i]')].find(vis);
   const setter = Object.getOwnPropertyDescriptor(
     window.HTMLInputElement.prototype, 'value').set;
   const fill = (el, v) => { setter.call(el, v);
-    el.dispatchEvent(new Event('input', {bubbles: true})); };
+    el.dispatchEvent(new Event('input', {bubbles: true}));
+    el.dispatchEvent(new Event('change', {bubbles: true})); };
   if (single) { fill(single, %s); return true; }
   const boxes = [...document.querySelectorAll('input')].filter(e =>
     vis(e) && ((e.getAttribute('maxlength') === '1') || (e.inputMode === 'numeric'))
@@ -166,10 +173,7 @@ _CODE_FILL_JS = """(function(){
 _CODE_VALUE_JS = """(function(){
   const vis = e => e && e.getClientRects().length > 0
     && getComputedStyle(e).visibility !== 'hidden' && !e.disabled;
-  const single = [...document.querySelectorAll(
-    'input[autocomplete="one-time-code"],input[inputmode="numeric"],'
-    'input[inputmode="decimal"],input[name*="code" i],input[id*="code" i],'
-    'input[id*="otp" i],input[name*="otp" i]')].find(vis);
+  const single = [...document.querySelectorAll('input[autocomplete="one-time-code"],input[inputmode="numeric"],input[inputmode="decimal"],input[name*="code" i],input[id*="code" i],input[id*="otp" i],input[name*="otp" i]')].find(vis);
   if (single) return single.value ? single.value : '';
   const boxes = [...document.querySelectorAll('input')].filter(e =>
     vis(e) && ((e.getAttribute('maxlength') === '1') || (e.inputMode === 'numeric'))
@@ -249,6 +253,11 @@ class LoginSession:
         self._identifier_seen_at = None
         self._password_seen_at = None
         self._code_submitted_at = None
+        # When Continue was last clicked for the identifier; an empty
+        # identifier field is not re-filled within
+        # _IDENTIFIER_REFILL_GRACE of this, so a reload right after
+        # Continue cannot trigger a second code send.
+        self._identifier_clicked_at = None
         if proxy:
             proxy_dict = dict(proxy)
         elif fallback_proxy:
@@ -288,20 +297,27 @@ class LoginSession:
 
     def _field_value(self, finder_js: str) -> str:
         """Current value of the input found by finder_js ("" when the
-        field is absent or empty)."""
+        field is absent or empty). A JS error returns a dict, not a
+        string — treat anything that is not a string as empty, so a
+        failed probe can never masquerade as a filled field."""
         try:
-            return self.page.js(
-                "(function(){var el=(%s);return el ? el.value : '';})()" % finder_js) or ""
+            v = self.page.js(
+                "(function(){var el=(%s);return el ? el.value : '';})()" % finder_js)
         except Exception:
             return ""
+        return v if isinstance(v, str) else ""
 
     def _code_value(self) -> str:
         """Current value of the verification-code field (single input
-        or joined one-digit boxes); "" when absent or empty."""
+        or joined one-digit boxes); "" when absent or empty. A JS error
+        returns a dict, not a string — treat anything that is not a
+        string as empty, so a failed probe can never masquerade as the
+        code already being filled."""
         try:
-            return self.page.js(_CODE_VALUE_JS) or ""
+            v = self.page.js(_CODE_VALUE_JS)
         except Exception:
             return ""
+        return v if isinstance(v, str) else ""
 
     def advance(self, code=None):
         """Drive the login until a terminal outcome.
@@ -340,30 +356,69 @@ class LoginSession:
                     "muse.ai showed a captcha / human-verification challenge; "
                     "log in manually in a browser and import the cookies instead")
             if state.get("rejected"):
+                # Log what the page actually said (UI text only — input
+                # values are not part of innerText, so no credential
+                # can leak here); it is the only way to tell a genuine
+                # rejection from a false-positive match.
+                try:
+                    snippet = (self.page.js(
+                        "(document.body ? document.body.innerText : '')"
+                        ".slice(0, 200)") or "")
+                except Exception:
+                    snippet = ""
+                if not isinstance(snippet, str):
+                    snippet = ""
+                log.warning("login: muse.ai rejected the login; page text: %r",
+                            snippet[:200])
                 raise MuseAuthError(
                     "muse.ai rejected the login (wrong email, password or code); "
                     "check the credentials and try again")
             if state.get("code"):
                 if code is None:
+                    log.info("login: verification-code step reached; "
+                             "waiting for the user code")
                     return ("needs_code", None)
                 if self._code_value() != code:
                     # Empty, or still holding a previous code: fill the
                     # supplied code (a reload may have wiped the field).
-                    if not self.page.js(_CODE_FILL_JS % (json.dumps(code), json.dumps(code))):
+                    # The fill JS returns True on success and False when
+                    # no code field was found; a JS error returns an
+                    # error object, which is truthy — so only an exact
+                    # True counts as filled. (A SyntaxError in the fill
+                    # JS once passed this check as "success" and the
+                    # driver submitted an empty code, which muse.ai
+                    # rejected — that was the live failure.)
+                    fill_ok = self.page.js(
+                        _CODE_FILL_JS % (json.dumps(code), json.dumps(code)))
+                    if fill_ok is not True:
+                        log.warning("login: code fill failed (result=%r)", fill_ok)
                         raise MuseGenerationError(
                             "muse.ai asked for a verification code but the code field "
                             "could not be filled; try again or log in manually")
+                    log.info("login: verification code filled, submitting")
                     self._code_submitted_at = time.monotonic()
                     self.page.js(_CLICK_JS)
                     time.sleep(_STEP_POLL)
                     continue
-                # The field already holds this exact code: wait for the
-                # page to accept it; if it still waits past the grace,
-                # ask for another code instead of retrying forever.
-                if (self._code_submitted_at is not None
-                        and time.monotonic() < self._code_submitted_at + _CODE_GRACE):
+                # The field already holds this exact code. If this
+                # advance() call has not submitted it yet, submit it
+                # now — a previous call may have returned needs_code
+                # before clicking, and returning again without clicking
+                # would leave the user stuck. Otherwise wait for the
+                # page to accept it; past the grace, ask for another
+                # code instead of retrying forever.
+                if self._code_submitted_at is None:
+                    log.info("login: code field already holds the code; "
+                             "submitting it now")
+                    self._code_submitted_at = time.monotonic()
+                    self.page.js(_CLICK_JS)
                     time.sleep(_STEP_POLL)
                     continue
+                if time.monotonic() < self._code_submitted_at + _CODE_GRACE:
+                    time.sleep(_STEP_POLL)
+                    continue
+                log.info("login: code did not advance the flow; asking "
+                         "for another code")
                 return ("needs_code", None)
             if state.get("password"):
                 if not self._field_value(_PASSWORD_FINDER):
@@ -371,7 +426,7 @@ class LoginSession:
                         raise MuseAuthError(
                             "muse.ai asked for a password; enter the account password "
                             "and log in again")
-                    if not self.page.js(_set_value_js(_PASSWORD_FINDER, self.password)):
+                    if self.page.js(_set_value_js(_PASSWORD_FINDER, self.password)) is not True:
                         raise MuseGenerationError(
                             "muse.ai showed a password field that could not be filled")
                     self._password_seen_at = None
@@ -387,10 +442,21 @@ class LoginSession:
                 continue
             if state.get("identifier"):
                 if not self._field_value(_IDENTIFIER_FINDER):
-                    if not self.page.js(_set_value_js(_IDENTIFIER_FINDER, self.email)):
+                    # The field is empty. If Continue was clicked very
+                    # recently, the code step is probably about to
+                    # appear — wait for it instead of re-filling and
+                    # re-clicking, which would send a second code and
+                    # invalidate the one the user is about to receive.
+                    if (self._identifier_clicked_at is not None
+                            and time.monotonic() - self._identifier_clicked_at
+                            < _IDENTIFIER_REFILL_GRACE):
+                        time.sleep(_STEP_POLL)
+                        continue
+                    if self.page.js(_set_value_js(_IDENTIFIER_FINDER, self.email)) is not True:
                         raise MuseGenerationError(
                             "muse.ai showed a sign-in field that could not be filled")
                     self._identifier_seen_at = None
+                    self._identifier_clicked_at = time.monotonic()
                     self.page.js(_CLICK_JS)
                     time.sleep(_STEP_POLL)
                     continue

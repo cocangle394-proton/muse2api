@@ -315,9 +315,22 @@ email/phone → Continue → password or verification code), NOT verified
 against the live login page — the identifier → code shape was verified
 live on 2026-12-02, but the password step and the success path
 (hatch_sess extraction) still need the owner's real login to confirm.
+**Failure on 2026-12-02 (fixed):** a correctly entered OTP was rejected
+because the code never reached muse.ai's page — the code-fill JS had a
+SyntaxError (Python-style implicit string concatenation, `'a' 'b'`,
+which is invalid JS), and CDP returns a truthy error object for a
+throwing expression, so the driver read the failed fill as success and
+submitted an empty code. Fixed by single-line selector strings, fill
+checks that only an exact `True` counts as filled, value probes that
+treat non-strings as empty, a 5 s refill grace on the identifier (no
+second Continue right after the first, so no second code is sent), and
+a second Verify re-submitting a code that is already in the field.
+The driver now also logs the page text when muse.ai rejects a login,
+so a genuine rejection can be told apart from a false positive.
 Tests: `tests/test_login_update_cookies.py` (session stubbed, plus the
-real `LoginSession.advance()` against a scripted fake page; no live
-login — the owner tests it from the admin UI).
+real `LoginSession.advance()` against a scripted fake page; every JS
+template is also validated with `node --check` when node is available;
+no live login — the owner tests it from the admin UI).
 
 ### Manual B2 backup / restore buttons (on-demand, no cron)
 
