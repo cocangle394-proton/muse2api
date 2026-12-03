@@ -2788,7 +2788,7 @@ async def login_account(aid: str, payload: dict = Body(...), _=Depends(auth)):
     Email, password and code are only used for this one login attempt:
     never stored, logged, or returned. The login runs in a disposable
     isolated browser context using the account's proxy when it has one,
-    else CFG.login_proxy.
+    else a direct connection.
     """
     acc = store.get_account(aid)
     if not acc:
@@ -2805,7 +2805,7 @@ async def login_account(aid: str, payload: dict = Body(...), _=Depends(auth)):
         with GEN_LOCK, _account_operation(aid) as account:
             proxy = _account_proxy(account)
             session = start_login(engine, email, password or None,
-                                  proxy=proxy, fallback_proxy=CFG.login_proxy)
+                                  proxy=proxy)
             try:
                 status, fresh = session.advance()
             except Exception:

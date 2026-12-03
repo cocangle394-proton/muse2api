@@ -237,8 +237,7 @@ class LoginSession:
     is idempotent and never raises.
     """
 
-    def __init__(self, engine, email, password=None, proxy=None,
-                 fallback_proxy=None):
+    def __init__(self, engine, email, password=None, proxy=None):
         self.engine = engine
         self.email = email
         self.password = password
@@ -259,12 +258,10 @@ class LoginSession:
         # _IDENTIFIER_REFILL_GRACE of this, so a reload right after
         # Continue cannot trigger a second code send.
         self._identifier_clicked_at = None
-        if proxy:
-            proxy_dict = dict(proxy)
-        elif fallback_proxy:
-            proxy_dict = {"server": fallback_proxy}
-        else:
-            proxy_dict = None
+        # The account's own proxy, or None for a direct connection.
+        # There is no separate login proxy: an account without a proxy
+        # logs in over the default network.
+        proxy_dict = dict(proxy) if proxy else None
         closer = lambda: None  # noqa: E731
         if proxy_dict:
             try:
@@ -543,15 +540,14 @@ class LoginSession:
             pass
 
 
-def start_login(engine, email, password=None, proxy=None,
-                fallback_proxy=None):
+def start_login(engine, email, password=None, proxy=None):
     """Begin a muse.ai login attempt and return the live LoginSession.
 
-    proxy: the account's configured proxy dict ({"server": ...}), if any.
-    fallback_proxy: proxy URL string used when the account has no proxy
-    (usually CFG.login_proxy); None means a direct connection.
+    proxy: the account's configured proxy dict ({"server": ...}), if any;
+    None means a direct connection over the default network. There is
+    no separate login proxy.
     Raises MuseProxyError (egress path failed) or MuseGenerationError
     (browser / isolated context could not be started). The caller drives
     the session with advance() and must close() it on every path.
     """
-    return LoginSession(engine, email, password, proxy, fallback_proxy)
+    return LoginSession(engine, email, password, proxy)

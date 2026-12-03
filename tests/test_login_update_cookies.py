@@ -318,9 +318,8 @@ async def main():
         # --- Step 1, email only (password is optional): needs_code + session ---
         sessions = []
 
-        def fake_start(engine, email, password=None, proxy=None, fallback_proxy=None):
-            sessions.append({"email": email, "password": password, "proxy": proxy,
-                             "fallback_proxy": fallback_proxy})
+        def fake_start(engine, email, password=None, proxy=None):
+            sessions.append({"email": email, "password": password, "proxy": proxy})
             s = FakeLoginSession(outcome="needs_code")
             sessions[-1]["session"] = s
             return s
@@ -338,13 +337,15 @@ async def main():
                f"expected a login_session id, got {data}")
         expect("verification code" in (data.get("message") or "").lower(),
                f"message must name the code step, got {data}")
-        # The driver got the email, no password, and the fallback proxy.
+        # The driver got the email, no password, and no proxy: the account
+        # has none, so the login goes direct — there is no separate
+        # login proxy to fall back to.
         expect(len(sessions) == 1, f"start_login should be called once, got {len(sessions)}")
         expect(sessions[0]["email"] == "a@example.com", "driver must receive the email")
         expect(sessions[0]["password"] is None, "password must be None when not supplied")
         expect(sessions[0]["proxy"] is None, "account has no proxy; driver proxy must be None")
-        expect(sessions[0]["fallback_proxy"] == mod.CFG.login_proxy,
-               f"driver fallback must be CFG.login_proxy, got {sessions[0]}")
+        expect("fallback_proxy" not in sessions[0],
+               f"no separate login proxy must be passed, got {sessions[0]}")
         # The session is pending under that id, and cookies are unchanged.
         expect(sid in mod._PENDING_LOGINS, "pending login must be stored under the session id")
         expect(mod._PENDING_LOGINS[sid]["aid"] == aid, "pending login must be bound to the account")
@@ -456,7 +457,7 @@ async def main():
             mod._PENDING_LOGINS.pop(_sid)["session"].close()
 
         # --- Step 1 that completes without a code: direct success ---
-        def fake_direct(engine, email, password=None, proxy=None, fallback_proxy=None):
+        def fake_direct(engine, email, password=None, proxy=None):
             return FakeLoginSession(outcome="cookies")
 
         mod.start_login = fake_direct
@@ -477,7 +478,7 @@ async def main():
                 raise mod.MuseAuthError("muse.ai rejected the login")
 
         failing = []
-        def fake_fails2(engine, email, password=None, proxy=None, fallback_proxy=None):
+        def fake_fails2(engine, email, password=None, proxy=None):
             s = FailingSession(outcome="fail")
             failing.append(s)
             return s

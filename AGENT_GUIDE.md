@@ -302,13 +302,12 @@ clear message instead of hanging. Email, password and code are only
 used for that one login: never stored, logged, or returned.
 
 Egress: the login uses the account's configured proxy when it has one,
-otherwise `MUSE2API_LOGIN_PROXY` (default
-`socks5://100.87.63.38:1080`). **That default proxy was down on
-2026-12-02** (its host left the tailnet), so on a machine without a
-direct route to muse.ai the login fails with a clear proxy error until
-a working proxy is set — either per-account, or via the env var. On a
-host with direct muse.ai access (e.g. Colab) set `MUSE2API_LOGIN_PROXY`
-to an empty value to log in directly with no proxy.
+otherwise a direct connection over the default network — there is no
+separate login proxy. (The old `MUSE2API_LOGIN_PROXY` default,
+`socks5://100.87.63.38:1080`, died with its host on 2026-12-02 and
+was removed on 2026-12-03: an account without a proxy now logs in
+directly, and on a machine without a direct route to muse.ai such a
+login fails until a proxy is set on that account.)
 Driver: `muse_login.py` (`LoginSession` / `start_login`); its selectors
 are best-effort from public guides (identifier-first Meta Account flow:
 email/phone → Continue → password or verification code), NOT verified
