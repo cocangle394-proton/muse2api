@@ -500,12 +500,12 @@ Thank the following developers for their code contributions and feature improvem
 - 🌟 **[@Yeadon8888](https://github.com/Yeadon8888)** (PR [#32](https://github.com/czg86389-hub/muse2api/pull/32)) — Added ordered multi-reference image generation, editing, and image-to-video support
 - 🌟 **[@pandalaohe](https://github.com/pandalaohe)** (PR [#24](https://github.com/czg86389-hub/muse2api/pull/24)) — Provided reference-image local file and private URL security policies, redirect re-checks, and DNS rebinding protection
 - 🌟 **[@QuartzWarrior](https://github.com/QuartzWarrior)** (PR [#25](https://github.com/czg86389-hub/muse2api/pull/25)) — Contributed per-account independent HTTP proxy basics, authentication handover, configuration UI, and isolation regression tests
-- [@Roins-hub](https://github.com/Roins-hub): New Muse input-area compatibility, video/audio/document reference materials (PR #40).
-
-- [@WXJJ0520](https://github.com/WXJJ0520): Scoped the send button to the current input area, fixed sidebar history mismatches, and added real Chromium regression tests (PR [#48](https://github.com/czg86389-hub/muse2api/pull/48)).
-
-- [@Yeadon8888](https://github.com/Yeadon8888): Kept Cookie rotation in unassigned session responses, avoiding continued use of expired old values (PR [#60](https://github.com/czg86389-hub/muse2api/pull/60)).
-- [@ALight777](https://github.com/ALight777): Current-window Cookie storage isolation, independent queue budgets, real version reporting and read-only update checks, video thumbnails (PR [#58](https://github.com/czg86389-hub/muse2api/pull/58), [#55](https://github.com/czg86389-hub/muse2api/pull/55), [#57](https://github.com/czg86389-hub/muse2api/pull/57), [#51](https://github.com/czg86389-hub/muse2api/pull/51)).
+- 🌟 **[@Roins-hub](https://github.com/Roins-hub)** (PR [#40](https://github.com/czg86389-hub/muse2api/pull/40)) — New Muse input-area compatibility, video/audio/document reference material support
+- 🌟 **[@WXJJ0520](https://github.com/WXJJ0520)** (PR [#48](https://github.com/czg86389-hub/muse2api/pull/48)) — Scoped the send button to the current input area, fixed sidebar history mismatches, and added real Chromium regression tests
+- 🌟 **[@Yeadon8888](https://github.com/Yeadon8888)** (PR [#60](https://github.com/czg86389-hub/muse2api/pull/60)) — Kept Cookie rotation in unassigned session responses, avoiding continued use of expired old values
+- 🌟 **[@ALight777](https://github.com/ALight777)** (PR [#51](https://github.com/czg86389-hub/muse2api/pull/51), [#55](https://github.com/czg86389-hub/muse2api/pull/55), [#57](https://github.com/czg86389-hub/muse2api/pull/57), [#58](https://github.com/czg86389-hub/muse2api/pull/58)) — Current-window Cookie storage isolation, independent queue budgets, real version reporting and read-only update checks, video thumbnails
+- 🌟 **[@Aster110](https://github.com/Aster110)** (PR [#66](https://github.com/czg86389-hub/muse2api/pull/66), [#67](https://github.com/czg86389-hub/muse2api/pull/67)) — Added small-VPS and front-key gateway deployment notes, new opt-in chat usage estimation (`MUSE2API_ESTIMATE_USAGE`) and offline unit tests
+- 🌟 **[@hikenshi](https://github.com/hikenshi)** (Issue [#68](https://github.com/czg86389-hub/muse2api/issues/68)) — Investigated and located the Chromium / `chrome_crashpad` zombie-process accumulation in Docker and provided the root-cause fix
 
 Everyone is welcome to submit PRs and Issues — let's make the project even stronger and better together!
 
