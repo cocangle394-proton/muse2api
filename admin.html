@@ -395,6 +395,7 @@
       </div>
       <div style="margin-top:12px;display:flex;gap:10px;flex-wrap:wrap">
         <button class="primary-lg" onclick="addAccount(false)">Import accounts</button>
+        <button class="secondary" onclick="openLoginNew()">Log In</button>
         <button class="ghost" onclick="document.getElementById('newCookie').value='';">Clear</button>
       </div>
     </div>
@@ -735,6 +736,7 @@ t = requests.post(<span class="s">"BASE/v1/videos"</span>, json={<span class="s"
           <tr><td class="mono">POST</td><td class="mono">/admin/accounts/{id}/quota</td><td>Read this account's remaining quota live</td></tr>
           <tr><td class="mono">POST</td><td class="mono">/admin/accounts/{id}/cookies</td><td>Update this account's cookies</td></tr>
           <tr><td class="mono">POST</td><td class="mono">/admin/accounts/{id}/login</td><td>Log in with email (OTP verification code, password only if asked) and refresh this account's cookies</td></tr>
+          <tr><td class="mono">POST</td><td class="mono">/admin/accounts/login-new</td><td>Log in with email (OTP verification code, password only if asked) and add the account — refreshes it if the email is already added</td></tr>
           <tr><td class="mono">POST</td><td class="mono">/admin/backup</td><td>Back up the current data to B2 as a new bundle (manual)</td></tr>
           <tr><td class="mono">POST</td><td class="mono">/admin/restore</td><td>Restore the latest B2 bundle onto this server (manual)</td></tr>
           <tr><td class="mono">GET</td><td class="mono">/admin/tasks</td><td>Tasks</td></tr>
@@ -860,6 +862,29 @@ t = requests.post(<span class="s">"BASE/v1/videos"</span>, json={<span class="s"
     <div class="proxy-actions">
       <button type="button" class="ghost" onclick="$('loginDialog').close()">Cancel</button>
       <button type="submit" id="loginSubmit">Send code</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="loginNewDialog" class="proxy-dialog" aria-labelledby="loginNewTitle" aria-describedby="loginNewHelp">
+  <form id="loginNewForm">
+    <h2 id="loginNewTitle">Log in to add an account</h2>
+    <p class="hint" id="loginNewHelp">The server logs in to muse.ai with this email and adds the account with its fresh cookies — no cookie copy needed. muse.ai usually sends a verification code (OTP) instead of asking for a password. The email, password and code are only used for this one login and are never stored.</p>
+    <div id="loginNewStep1">
+      <label for="loginNewEmail">muse.ai email</label>
+      <input id="loginNewEmail" type="email" autocomplete="username" spellcheck="false" placeholder="name@example.com">
+      <label for="loginNewPassword">muse.ai password (only if asked)</label>
+      <input id="loginNewPassword" type="password" autocomplete="current-password">
+    </div>
+    <div id="loginNewStep2" hidden>
+      <label for="loginNewCode">Verification code</label>
+      <input id="loginNewCode" type="text" autocomplete="one-time-code" inputmode="numeric" spellcheck="false" placeholder="6-digit code from SMS or email">
+      <p class="hint">muse.ai sent a verification code by SMS or email. Enter it to finish the login — the code goes to the same login session, so do not start over.</p>
+    </div>
+    <div id="loginNewError" role="alert"></div>
+    <div class="proxy-actions">
+      <button type="button" class="ghost" onclick="$('loginNewDialog').close()">Cancel</button>
+      <button type="submit" id="loginNewSubmit">Send code</button>
     </div>
   </form>
 </dialog>
@@ -1183,6 +1208,10 @@ const I18N_EN = {
   "muse.ai sent a verification code by SMS or email. Enter it to finish the login — the code goes to the same login session, so do not start over.": "muse.ai sent a verification code by SMS or email. Enter it to finish the login — the code goes to the same login session, so do not start over.",
   "Send code": "Send code",
   "Verify & update": "Verify & update",
+  "Log In": "Log In",
+  "Log in to add an account": "Log in to add an account",
+  "The server logs in to muse.ai with this email and adds the account with its fresh cookies — no cookie copy needed. muse.ai usually sends a verification code (OTP) instead of asking for a password. The email, password and code are only used for this one login and are never stored.": "The server logs in to muse.ai with this email and adds the account with its fresh cookies — no cookie copy needed. muse.ai usually sends a verification code (OTP) instead of asking for a password. The email, password and code are only used for this one login and are never stored.",
+  "Verify & add": "Verify & add",
   "Enter the muse.ai email.": "Enter the muse.ai email.",
   "Enter the verification code.": "Enter the verification code.",
   "muse.ai asked for a verification code — enter it below.": "muse.ai asked for a verification code — enter it below.",
@@ -2237,6 +2266,92 @@ $('loginForm').addEventListener('submit', async event => {
     $('loginError').textContent = 'Login failed: ' + e.message;
   }
   finally { loginBusy = false; $('loginSubmit').disabled = false; }
+});
+
+/* ================= Log in to add an account =================
+ * Same two-step OTP flow as "Login to update", but the login has no
+ * account yet: it POSTs to /admin/accounts/login-new and, on success,
+ * the server either creates the account (labelled with the email) or
+ * refreshes the one already labelled with it. */
+let loginNewSessionId = null;
+let loginNewBusy = false;
+function openLoginNew(){
+  loginNewSessionId = null;
+  loginNewBusy = false;
+  $('loginNewForm').reset();
+  $('loginNewStep1').hidden = false;
+  $('loginNewStep2').hidden = true;
+  $('loginNewSubmit').textContent = 'Send code';
+  $('loginNewError').textContent = '';
+  $('loginNewSubmit').disabled = false;
+  $('loginNewDialog').showModal();
+  $('loginNewEmail').focus();
+}
+$('loginNewDialog').addEventListener('close', () => {
+  // Never leave credentials in the form after the dialog closes.
+  $('loginNewForm').reset();
+  $('loginNewStep1').hidden = false;
+  $('loginNewStep2').hidden = true;
+  $('loginNewSubmit').textContent = 'Send code';
+  $('loginNewError').textContent = '';
+  loginNewSessionId = null;
+  loginNewBusy = false;
+});
+$('loginNewForm').addEventListener('submit', async event => {
+  event.preventDefault();
+  if (loginNewBusy) return;
+  loginNewBusy = true;
+  $('loginNewSubmit').disabled = true;
+  $('loginNewError').textContent = '';
+  try{
+    let r;
+    if (loginNewSessionId){
+      // Step 2: the code goes to the SAME login session step 1 opened —
+      // never a fresh login, or muse.ai rejects the old code.
+      const code = $('loginNewCode').value.trim();
+      if (!code){
+        $('loginNewError').textContent = 'Enter the verification code.';
+        return;
+      }
+      r = await api('/admin/accounts/login-new', {method:'POST', body: JSON.stringify({login_session: loginNewSessionId, code})});
+    } else {
+      // Step 1: email is required; the password is only sent when the
+      // user entered one (muse.ai usually asks for a code, not a password).
+      const email = $('loginNewEmail').value.trim();
+      const password = $('loginNewPassword').value;
+      if (!email){
+        $('loginNewError').textContent = 'Enter the muse.ai email.';
+        return;
+      }
+      const body = {email};
+      if (password) body.password = password;
+      r = await api('/admin/accounts/login-new', {method:'POST', body: JSON.stringify(body)});
+    }
+    if (r.needs_code){
+      // Step 1 reached the code step (or step 2 needs another code):
+      // keep the same pending session and show the OTP field.
+      loginNewSessionId = r.login_session || loginNewSessionId;
+      $('loginNewStep1').hidden = true;
+      $('loginNewStep2').hidden = false;
+      $('loginNewSubmit').textContent = 'Verify & add';
+      $('loginNewError').textContent = r.message || 'muse.ai asked for a verification code — enter it below.';
+      $('loginNewCode').focus();
+      return;
+    }
+    toast(r.created ? `Account added via login: ${r.label}` : `Cookies refreshed via login: ${r.label}`, 'ok');
+    $('loginNewDialog').close();
+    loadPool();
+  }catch(e){
+    // An expired session means the pending login is gone: reset to step 1.
+    if (/expired|start again/i.test(e.message || '')){
+      loginNewSessionId = null;
+      $('loginNewStep1').hidden = false;
+      $('loginNewStep2').hidden = true;
+      $('loginNewSubmit').textContent = 'Send code';
+    }
+    $('loginNewError').textContent = 'Login failed: ' + e.message;
+  }
+  finally { loginNewBusy = false; $('loginNewSubmit').disabled = false; }
 });
 
 async function delAcc(id, label){

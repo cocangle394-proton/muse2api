@@ -498,6 +498,185 @@ async def main():
         expect(mod.store.get_account(aid)["cookies"] == before,
                "cookies must not change when the login fails")
 
+        # --- Log in to ADD a new account: POST /admin/accounts/login-new ---
+        # Same two-step OTP flow, but no account exists yet: the login
+        # runs direct (a new account has no proxy) and on success creates
+        # the account labelled with the email — or refreshes it when the
+        # email is already added. A pending login-new session is unbound,
+        # so it must not be usable from the per-account endpoint, and
+        # vice versa.
+        new_email = "new@example.com"
+        n_before = len(mod.store.accounts)
+
+        # 400: missing email.
+        for body in ({}, {"password": "pw"}):
+            r = await client.post_json("/admin/accounts/login-new", body)
+            expect(r.status_code == 400,
+                   f"login-new expected 400 for {body}, got {r.status_code}")
+
+        # 401: no API key.
+        r = await anon.post_json("/admin/accounts/login-new", {"email": new_email})
+        expect(r.status_code == 401,
+               f"login-new without key must be 401, got {r.status_code}")
+
+        # A session that reaches the code step but rejects the code.
+        class RejectingSession(FakeLoginSession):
+            def advance(self, code=None):
+                self.advance_calls.append(code)
+                if code is None:
+                    return ("needs_code", None)
+                raise mod.MuseAuthError("muse.ai rejected the login")
+
+        new_sessions = []
+
+        def fake_reject(engine, email, password=None, proxy=None):
+            new_sessions.append({"email": email, "password": password, "proxy": proxy})
+            s = RejectingSession(outcome="needs_code")
+            new_sessions[-1]["session"] = s
+            return s
+
+        # Step 1, email only: needs_code + session, driver runs direct.
+        mod.start_login = fake_reject
+        capture.records.clear()
+        r = await client.post_json("/admin/accounts/login-new", {"email": new_email})
+        expect(r.status_code == 200, f"login-new step 1 failed: {r.status_code} {r.body!r}")
+        data = r.json()
+        expect(data.get("ok") is False and data.get("needs_code") is True,
+               f"login-new expected needs_code, got {data}")
+        sid_r = data.get("login_session")
+        expect(isinstance(sid_r, str) and len(sid_r) == 32,
+               f"login-new expected a login_session id, got {data}")
+        expect(len(new_sessions) == 1,
+               f"start_login should be called once, got {len(new_sessions)}")
+        expect(new_sessions[0]["email"] == new_email, "driver must receive the email")
+        expect(new_sessions[0]["password"] is None, "password must be None when not supplied")
+        expect(new_sessions[0]["proxy"] is None,
+               "a new account has no proxy; the login must go direct")
+        expect(mod._PENDING_LOGINS[sid_r]["aid"] is None,
+               "a login-new pending session must be unbound")
+        expect(mod._PENDING_LOGINS[sid_r]["email"] == new_email,
+               "a login-new pending session must carry the email")
+        expect(len(mod.store.accounts) == n_before,
+               "step 1 must not create an account")
+
+        # Step 2 with a wrong code: 502, session closed, no account.
+        r = await client.post_json("/admin/accounts/login-new",
+                                   {"login_session": sid_r, "code": "000000"})
+        expect(r.status_code == 502, f"wrong code must be 502, got {r.status_code}")
+        expect("rejected" in r.body.decode(),
+               f"error must name the rejection, got {r.body!r}")
+        expect(sid_r not in mod._PENDING_LOGINS, "a failed step 2 must drop the session")
+        expect(new_sessions[0]["session"].closed, "a failed step 2 must close the session")
+        expect(len(mod.store.accounts) == n_before,
+               "a failed login must not create an account")
+        expect("000000" not in r.body.decode(), "code leaked into the response body")
+        expect(all("000000" not in line for line in capture.records),
+               "code leaked into the logs")
+
+        # Step 1 + step 2 success: a new enabled account is created.
+        def fake_new_start(engine, email, password=None, proxy=None):
+            new_sessions.append({"email": email, "password": password, "proxy": proxy})
+            s = FakeLoginSession(outcome="needs_code")
+            new_sessions[-1]["session"] = s
+            return s
+
+        mod.start_login = fake_new_start
+        new_sessions.clear()
+        capture.records.clear()
+        r = await client.post_json("/admin/accounts/login-new",
+                                   {"email": new_email, "password": password})
+        expect(r.status_code == 200, f"login-new step 1 failed: {r.status_code} {r.body!r}")
+        sid_n = r.json()["login_session"]
+        expect(new_sessions[0]["password"] == password,
+               "supplied password must reach the driver")
+        r = await client.post_json("/admin/accounts/login-new",
+                                   {"login_session": sid_n, "code": code})
+        expect(r.status_code == 200, f"login-new step 2 failed: {r.status_code} {r.body!r}")
+        data = r.json()
+        expect(data.get("ok") is True, f"expected ok, got {data}")
+        expect(data.get("created") is True, f"a first login must create, got {data}")
+        expect(data.get("label") == new_email, f"expected label {new_email}, got {data}")
+        expect(data.get("cookie_count") == 2, f"expected 2 cookies, got {data}")
+        new_id = data.get("id")
+        expect(isinstance(new_id, str) and new_id, f"expected an id, got {data}")
+        expect(len(mod.store.accounts) == n_before + 1,
+               "a successful login must create exactly one account")
+        acc = mod.store.get_account(new_id)
+        expect(acc is not None, "the created account must exist in the store")
+        expect(acc["label"] == new_email, f"created label must be the email, got {acc}")
+        expect(acc.get("enabled") is True, "a created account must be enabled")
+        expect(acc["cookies"].get("hatch_sess") == "new-sess",
+               "store must hold the fresh hatch_sess")
+        expect(acc.get("note") == "Added via login",
+               f"unexpected note: {acc.get('note')!r}")
+        expect(acc.get("proxy") is None, "a created account has no proxy yet")
+        expect(code not in r.body.decode(), "code leaked into the response body")
+        expect(all(code not in line for line in capture.records),
+               "code leaked into the logs")
+        expect(all(password not in line for line in capture.records),
+               "password leaked into the logs")
+
+        # A second login with the same email refreshes instead of
+        # creating a duplicate.
+        new_sessions.clear()
+        capture.records.clear()
+        r = await client.post_json("/admin/accounts/login-new", {"email": new_email})
+        sid_n2 = r.json()["login_session"]
+        r = await client.post_json("/admin/accounts/login-new",
+                                   {"login_session": sid_n2, "code": code})
+        expect(r.status_code == 200, f"second login failed: {r.status_code} {r.body!r}")
+        data = r.json()
+        expect(data.get("ok") is True, f"expected ok, got {data}")
+        expect(data.get("created") is False,
+               f"an existing email must refresh, not create, got {data}")
+        expect(data.get("id") == new_id, f"expected the same id {new_id}, got {data}")
+        expect(len(mod.store.accounts) == n_before + 1,
+               "a second login with the same email must not duplicate the account")
+        acc = mod.store.get_account(new_id)
+        expect(acc.get("note") == "Cookies updated via login",
+               f"unexpected note: {acc.get('note')!r}")
+        expect(acc["cookies"].get("hatch_sess") == "new-sess",
+               "the refresh must store the fresh cookies")
+
+        # --- A pending session is bound to its flow: update <-> login-new ---
+        # A pending per-account login must not complete via login-new.
+        new_sessions.clear()
+        r = await client.post_json(f"/admin/accounts/{aid}/login",
+                                   {"email": "a@example.com"})
+        sid_u = r.json()["login_session"]
+        expect(sid_u in mod._PENDING_LOGINS, "the update login must be pending")
+        r = await client.post_json("/admin/accounts/login-new",
+                                   {"login_session": sid_u, "code": code})
+        expect(r.status_code == 410,
+               f"an update session must not work via login-new, got {r.status_code}")
+        expect(sid_u in mod._PENDING_LOGINS,
+               "a rejected cross-flow take must not consume the session")
+        # Complete it through its own endpoint to clean up.
+        r = await client.post_json(f"/admin/accounts/{aid}/login",
+                                   {"login_session": sid_u, "code": code})
+        expect(r.status_code == 200, f"cleanup step 2 failed: {r.status_code} {r.body!r}")
+
+        # A pending login-new session must not complete via the
+        # per-account endpoint.
+        cross_email = "cross@example.com"
+        r = await client.post_json("/admin/accounts/login-new", {"email": cross_email})
+        sid_c = r.json()["login_session"]
+        r = await client.post_json(f"/admin/accounts/{aid}/login",
+                                   {"login_session": sid_c, "code": code})
+        expect(r.status_code == 410,
+               f"a login-new session must not work via the update endpoint, got {r.status_code}")
+        expect(sid_c in mod._PENDING_LOGINS,
+               "a rejected cross-flow take must not consume the session")
+        # Complete it through login-new: it creates the account.
+        r = await client.post_json("/admin/accounts/login-new",
+                                   {"login_session": sid_c, "code": code})
+        expect(r.status_code == 200, f"login-new step 2 failed: {r.status_code} {r.body!r}")
+        data = r.json()
+        expect(data.get("created") is True and data.get("label") == cross_email,
+               f"expected a created account for {cross_email}, got {data}")
+        expect(len(mod.store.accounts) == n_before + 2,
+               "only the two logins may create accounts")
+
         # --- Real LoginSession.advance() against a scripted fake page ---
         # The bug: step 1 closed the page, so step 2's code went to a fresh
         # browser and was rejected. Here the SAME fake page must survive

@@ -2735,9 +2735,12 @@ def _pending_login_sweep() -> int:
     return len(expired)
 
 
-def _pending_login_put(aid: str, session) -> str:
+def _pending_login_put(aid: str | None, session, email: str | None = None) -> str:
     """Register a pending login; one per account — a new step 1 closes
-    and replaces any older pending login for the same account."""
+    and replaces any older pending login for the same account (for the
+    login-new flow aid is None, so it replaces any older unbound one).
+    The email step 1 used is kept with the record: the login-new flow
+    needs it at step 2 to find or create the account."""
     _pending_login_sweep()
     sid = uuid.uuid4().hex
     replaced = []
@@ -2746,6 +2749,7 @@ def _pending_login_put(aid: str, session) -> str:
             if rec["aid"] == aid:
                 replaced.append(_PENDING_LOGINS.pop(old_sid))
         _PENDING_LOGINS[sid] = {"session": session, "aid": aid,
+                                "email": email,
                                 "created_at": int(time.time())}
     for rec in replaced:
         try:
@@ -2757,15 +2761,16 @@ def _pending_login_put(aid: str, session) -> str:
 
 def _pending_login_take(sid: str, aid: str | None = None):
     """Remove and return the pending login for sid, or None when unknown,
-    expired, or (when aid is given) bound to another account. A rejected
-    take leaves the session pending. A restart drops every pending login,
-    so after one the id is simply unknown."""
+    expired, or bound to a different account than aid (aid None only
+    matches an unbound, login-new pending login). A rejected take leaves
+    the session pending. A restart drops every pending login, so after
+    one the id is simply unknown."""
     _pending_login_sweep()
     with _PENDING_LOGINS_LOCK:
         rec = _PENDING_LOGINS.get(sid)
         if rec is None:
             return None
-        if aid is not None and rec["aid"] != aid:
+        if rec["aid"] != aid:
             return None
         return _PENDING_LOGINS.pop(sid)
 
@@ -2831,12 +2836,70 @@ async def login_account(aid: str, payload: dict = Body(...), _=Depends(auth)):
             "message": "muse.ai sent a verification code by SMS or email; enter it to finish the login"}
 
 
-async def _login_step2(aid: str, sid: str, payload: dict):
+@app.post("/admin/accounts/login-new")
+async def login_new_account(payload: dict = Body(...), _=Depends(auth)):
+    """Log in to muse.ai and ADD the account — two-step OTP flow.
+
+    Same driver and pending-session machinery as
+    /admin/accounts/{id}/login, but there is no account yet: the login
+    runs direct (a new account has no proxy), and on success the cookies
+    either refresh the account whose label equals the email or create a
+    new enabled account labelled with the email. Step 1: {email,
+    password?} drives the login to the code step and returns
+    {"ok": false, "needs_code": true, "login_session": "<id>"}; the
+    browser page stays open on the server under that session id. Step 2:
+    {login_session, code} fills the code into the SAME page and returns
+    {"ok": true, "id", "label", "created", ...}. Pending sessions live
+    at most 10 minutes; an unknown or expired session id returns a
+    clear "start again" error.
+
+    Email, password and code are only used for this one login attempt:
+    never stored, logged, or returned.
+    """
+    sid = (payload.get("login_session") or "").strip() or None
+    if sid:
+        return await _login_step2(None, sid, payload)
+    email = (payload.get("email") or "").strip()
+    password = payload.get("password") or ""
+    if not email:
+        raise HTTPException(400, "Email is required")
+
+    def _probe():
+        with GEN_LOCK:
+            session = start_login(engine, email, password or None,
+                                  proxy=None)
+            try:
+                status, fresh = session.advance()
+            except Exception:
+                session.close()
+                raise
+            return session, status, fresh
+
+    try:
+        session, status, fresh = await asyncio.to_thread(_probe)
+    except HTTPException:
+        raise
+    except (MuseAuthError, MuseProxyError, MuseGenerationError) as exc:
+        return JSONResponse({"ok": False, "error": str(exc)[:300]}, status_code=502)
+    except Exception as exc:  # noqa: BLE001
+        return JSONResponse({"ok": False, "error": str(exc)[:300]}, status_code=502)
+    if status == "cookies":
+        session.close()
+        return _login_success(None, fresh, email=email)
+    # muse.ai waits for a verification code: keep the page open under a
+    # session id so the code goes to this same login attempt.
+    new_sid = _pending_login_put(None, session, email=email)
+    return {"ok": False, "needs_code": True, "login_session": new_sid,
+            "message": "muse.ai sent a verification code by SMS or email; enter it to finish the login"}
+
+
+async def _login_step2(aid: str | None, sid: str, payload: dict):
     """Complete a pending OTP login: fill the code into the same page
     that step 1 left open. The session is taken out of the store first,
     so it is closed on every path below — success, failure, or a code
     step that still waits (in which case it is re-registered under a
-    fresh session id for another try)."""
+    fresh session id for another try). aid None is the login-new flow:
+    the pending login is unbound and carries the email step 1 used."""
     code = (payload.get("code") or "").strip() or None
     if not code:
         raise HTTPException(400, "Verification code is required")
@@ -2847,8 +2910,12 @@ async def _login_step2(aid: str, sid: str, payload: dict):
              "error": "This login session expired or is unknown; start again from the email step"},
             status_code=410)
     session = rec["session"]
+    email = rec.get("email")
 
     def _probe():
+        if aid is None:
+            with GEN_LOCK:
+                return session.advance(code=code)
         with GEN_LOCK, _account_operation(aid) as account:
             return session.advance(code=code)
 
@@ -2865,17 +2932,20 @@ async def _login_step2(aid: str, sid: str, payload: dict):
         return JSONResponse({"ok": False, "error": str(exc)[:300]}, status_code=502)
     if status == "cookies":
         session.close()
-        return _login_success(aid, fresh)
+        return _login_success(aid, fresh, email=email)
     # muse.ai still waits for a code (the submitted one did not advance
     # the flow but was not rejected either): keep the same page pending
     # for another code, under a fresh session id.
-    new_sid = _pending_login_put(aid, session)
+    new_sid = _pending_login_put(aid, session, email=email)
     return {"ok": False, "needs_code": True, "login_session": new_sid,
             "message": "muse.ai still waits for a verification code; enter the new code"}
 
 
-def _login_success(aid: str, fresh: dict):
-    """Persist fresh cookies from a completed login."""
+def _login_success(aid: str | None, fresh: dict, email: str | None = None):
+    """Persist fresh cookies from a completed login. With aid given the
+    cookies refresh that account in place; with aid None (login-new)
+    they refresh the account whose label equals the email, or create a
+    new enabled account labelled with the email when there is none."""
     cookies = fresh.get("cookies") or {}
     if "hatch_sess" not in cookies:
         return JSONResponse(
@@ -2884,14 +2954,33 @@ def _login_success(aid: str, fresh: dict):
             status_code=502)
     exps = {k: int(v) for k, v in (fresh.get("cookies_exp") or {}).items()
             if _pos(v)}
-    updated = store.update_account(aid, cookies=cookies, ok=None,
-                                   note="Cookies updated via login",
-                                   expiry_anchor=int(time.time()),
-                                   cookies_exp=exps or None)
-    if not updated:
-        raise HTTPException(404, "Account not found")
-    return {"ok": True, "id": aid, "cookie_count": len(cookies),
-            "expires_at": updated.get("expires_at")}
+    if aid is not None:
+        updated = store.update_account(aid, cookies=cookies, ok=None,
+                                       note="Cookies updated via login",
+                                       expiry_anchor=int(time.time()),
+                                       cookies_exp=exps or None)
+        if not updated:
+            raise HTTPException(404, "Account not found")
+        return {"ok": True, "id": aid, "label": updated.get("label"),
+                "created": False, "cookie_count": len(cookies),
+                "expires_at": updated.get("expires_at")}
+    if not email:
+        raise HTTPException(400, "Email is required")
+    existing = next((a for a in store.accounts
+                     if (a.get("label") or "").lower() == email.lower()), None)
+    if existing is not None:
+        updated = store.update_account(existing["id"], cookies=cookies, ok=None,
+                                       note="Cookies updated via login",
+                                       expiry_anchor=int(time.time()),
+                                       cookies_exp=exps or None)
+        return {"ok": True, "id": existing["id"], "label": updated.get("label"),
+                "created": False, "cookie_count": len(cookies),
+                "expires_at": updated.get("expires_at")}
+    created = store.add_account(cookies, label=email, cookies_exp=exps or None)
+    store.update_account(created["id"], note="Added via login")
+    return {"ok": True, "id": created["id"], "label": created.get("label"),
+            "created": True, "cookie_count": len(cookies),
+            "expires_at": created.get("expires_at")}
 
 
 @app.post("/admin/relogin")
