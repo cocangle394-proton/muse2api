@@ -119,6 +119,13 @@ class Config:
     tool_protocol: bool = field(
         default_factory=lambda: _env("MUSE2API_TOOL_PROTOCOL", "0").strip() != "0")
 
+    # Usage estimation (off by default). The muse.ai web page returns no token counts, so usage is all 0 by default.
+    # With MUSE2API_ESTIMATE_USAGE=1, chat endpoints (/v1/chat/completions, /v1/responses)
+    # estimate tokens by character: 1 per CJK character, 1 per 4 other characters; responses carry an
+    # X-Muse2api-Usage: estimated header as a reminder that this is an estimate, not upstream metering.
+    estimate_usage: bool = field(
+        default_factory=lambda: _env("MUSE2API_ESTIMATE_USAGE", "0").strip() == "1")
+
     # Keepalive setting: whether to auto-keepalive disabled accounts, **off by default**.
     # When on, accounts manually disabled by an admin in the backend are still auto-kept-alive and VM-woken by the background daemon,
     # keeping the session alive, but they still will not take part in normal image/video generation or chat rotation.

@@ -466,6 +466,7 @@ Nginx reverse proxy needs `client_max_body_size` set to around 200M, otherwise l
 | `MUSE2API_VIDEO_HEDGE_LEASE_TIMEOUT` | `5` | Maximum seconds the second lane waits for an idle account; if none becomes available, only one lane runs |
 | `MUSE2API_REF_IMAGE_LOCAL_FILES` | `0` | Reading server-local paths is disabled by default; only trusted single-user deployments may explicitly set this to `1` to restore it |
 | `MUSE2API_REF_IMAGE_PRIVATE_FETCH` | `0` | Only public URLs are allowed by default, with per-hop DNS/redirect checks, pinning the checked IP, and no environment proxy; explicitly set to `1` to allow private/local URLs |
+| `MUSE2API_ESTIMATE_USAGE` | `0` | Chat endpoints (chat / responses) report all-zero `usage` by default (the muse.ai web page gives no token counts); set to `1` to estimate by character (1 per CJK character, 1 per 4 other characters) and add the `X-Muse2api-Usage: estimated` response header. Only an estimate, not upstream metering |
 
 Both switches default to `0`: all image generation, image editing, image tasks, and video endpoints prohibit server-local paths and private/local URLs. Data URLs, valid Base64, and public URLs work normally. Only set them explicitly to `1` to restore the corresponding legacy capability when you have confirmed the caller is trusted and it is actually needed.
 Policy rejections, download failures, and non-compliant MIME or size will return HTTP 400 before a task is submitted, and will not create a background task that only fails later.

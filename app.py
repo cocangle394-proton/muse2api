@@ -49,7 +49,7 @@ import time
 import uuid
 import zipfile
 
-from fastapi import Body, Depends, FastAPI, Header, HTTPException, Request
+from fastapi import Body, Depends, FastAPI, Header, HTTPException, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import (FileResponse, HTMLResponse, JSONResponse,
                                Response, StreamingResponse)
@@ -2144,6 +2144,33 @@ def _want_usage(stream_options) -> bool:
     return False
 
 
+_CJK_CHARS = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\uf900-\ufaff]")
+_ZERO_USAGE = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+
+
+def estimate_tokens(text: str | None) -> int:
+    """Rough token estimate: 1 per CJK character, 1 per 4 other characters (rounded up). Not real metering."""
+    if not text:
+        return 0
+    cjk = len(_CJK_CHARS.findall(text))
+    return cjk + -(-(len(text) - cjk) // 4)
+
+
+def _chat_usage(prompt: str, completion: str) -> dict:
+    """Return estimated usage when MUSE2API_ESTIMATE_USAGE=1, otherwise keep the original all-zero usage."""
+    if not CFG.estimate_usage:
+        return dict(_ZERO_USAGE)
+    p, c = estimate_tokens(prompt), estimate_tokens(completion)
+    return {"prompt_tokens": p, "completion_tokens": c, "total_tokens": p + c}
+
+
+def _usage_headers(headers: dict | None = None) -> dict:
+    out = dict(headers or {})
+    if CFG.estimate_usage:
+        out["X-Muse2api-Usage"] = "estimated"
+    return out
+
+
 def _pace_text(text: str, chunk_size: int = 2, delay: float = 0.012):
     """Split large text smoothly into tiny streaming tokens that mimic a native LLM typewriter.
     If the input text itself is tiny (<= 3 chars), emit it instantly with zero delay;
@@ -2168,7 +2195,7 @@ _SSE_HEADERS = {
 
 
 @app.post("/v1/chat/completions")
-async def chat_completions(req: ChatRequest, _=Depends(auth)):
+async def chat_completions(req: ChatRequest, response: Response = None, _=Depends(auth)):
     """OpenAI-compatible chat endpoint — any agent client can connect.
 
     Note: the muse.ai web app is an **auto-routed** agent with no model picker in the UI; all requests
@@ -2219,7 +2246,14 @@ async def chat_completions(req: ChatRequest, _=Depends(auth)):
                 # Send the role: assistant first packet the moment the handshake is established, so downstream clients capture the cursor within seconds
                 yield _sse(_chat_chunk(cid, created, model, {"role": "assistant"}))
 
-                stream_gen = safe_chat_stream(cookies, prompt, expires, timeout, account_id=acc_id)
+                raw_out: list[str] = []
+
+                def _tee(gen):
+                    for piece in gen:
+                        raw_out.append(piece)
+                        yield piece
+
+                stream_gen = _tee(safe_chat_stream(cookies, prompt, expires, timeout, account_id=acc_id))
                 if not tool_note:
                     for chunk in stream_gen:
                         for piece in _pace_text(chunk):
@@ -2263,7 +2297,7 @@ async def chat_completions(req: ChatRequest, _=Depends(auth)):
                     yield _sse({"id": cid, "object": "chat.completion.chunk",
                                 "created": created, "model": model,
                                 "choices": [],
-                                "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}})
+                                "usage": _chat_usage(prompt, "".join(raw_out))})
                 yield "data: [DONE]\n\n"
                 store.mark(acc_id, True, "")
             except MuseAuthError as exc:
@@ -2278,7 +2312,8 @@ async def chat_completions(req: ChatRequest, _=Depends(auth)):
                 yield _sse({"error": {"message": str(exc), "type": "server_error", "code": 502}})
             except Exception as exc:
                 yield _sse({"error": {"message": f"Internal error: {exc}", "type": "server_error", "code": 500}})
-        return StreamingResponse(sync_stream(), media_type="text/event-stream", headers=_SSE_HEADERS)
+        return StreamingResponse(sync_stream(), media_type="text/event-stream",
+                                 headers=_usage_headers(_SSE_HEADERS))
 
     def run() -> str:
         return "".join(safe_chat_stream(cookies, prompt, expires, timeout, account_id=acc_id))
@@ -2290,7 +2325,9 @@ async def chat_completions(req: ChatRequest, _=Depends(auth)):
     except MuseGenerationError as exc:
         raise HTTPException(502, str(exc))
 
-    usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+    usage = _chat_usage(prompt, text)
+    if response is not None:
+        response.headers.update(_usage_headers())
     if tool_note:
         calls, rest = parse_tool_calls(text)
         if calls:
@@ -2344,7 +2381,7 @@ def _sse_event(event: str, data: dict) -> str:
 
 
 @app.post("/v1/responses")
-async def responses_api(req: ResponsesRequest, _=Depends(auth)):
+async def responses_api(req: ResponsesRequest, response: Response = None, _=Depends(auth)):
     """OpenAI Responses API — the newer Codex defaults to this endpoint.
 
     Only the subset Codex actually uses is implemented: text in → text out (including streaming events).
@@ -2367,14 +2404,16 @@ async def responses_api(req: ResponsesRequest, _=Depends(auth)):
 
     def envelope(status: str, text: str = "") -> dict:
         done = status == "completed"
+        u = _chat_usage(prompt, text) if done else _ZERO_USAGE
         return {"id": rid, "object": "response", "created_at": created,
                 "status": status, "model": model,
                 "output": [{"type": "message", "id": mid, "role": "assistant",
                             "status": "completed" if done else "in_progress",
                             "content": ([{"type": "output_text", "text": text,
                                           "annotations": []}] if text else [])}],
-                "usage": {"input_tokens": 0, "output_tokens": 0,
-                          "total_tokens": 0}}
+                "usage": {"input_tokens": u["prompt_tokens"],
+                          "output_tokens": u["completion_tokens"],
+                          "total_tokens": u["total_tokens"]}}
 
     if req.stream:
         def sync_stream():
@@ -2414,7 +2453,8 @@ async def responses_api(req: ResponsesRequest, _=Depends(auth)):
                 yield _sse_event("response.failed", {
                     "type": "response.failed",
                     "response": envelope("failed")})
-        return StreamingResponse(sync_stream(), media_type="text/event-stream", headers=_SSE_HEADERS)
+        return StreamingResponse(sync_stream(), media_type="text/event-stream",
+                                 headers=_usage_headers(_SSE_HEADERS))
 
     def run() -> str:
         return "".join(safe_chat_stream(cookies, prompt, expires, timeout, account_id=acc_id))
@@ -2426,6 +2466,8 @@ async def responses_api(req: ResponsesRequest, _=Depends(auth)):
     except MuseGenerationError as exc:
         raise HTTPException(502, str(exc))
 
+    if response is not None:
+        response.headers.update(_usage_headers())
     return envelope("completed", text)
 
 
