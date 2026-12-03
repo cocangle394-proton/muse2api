@@ -178,6 +178,14 @@
   .result img,.result video{max-width:100%;max-height:420px;border-radius:9px;display:block;margin-top:10px;background:#060911}
   pre.out{background:#060911;border:1px solid var(--line);border-radius:9px;padding:12px;overflow:auto;max-height:280px;font-size:12px;color:#9fe8c0;margin:10px 0 0;white-space:pre-wrap;word-break:break-all}
 
+  /* ---------- Playground references ---------- */
+  .ref-list{display:flex;gap:10px;flex-wrap:wrap;margin-top:8px}
+  .ref-list:empty{display:none}
+  .ref-item{position:relative;width:120px;background:var(--bg2);border:1px solid var(--line);border-radius:9px;overflow:hidden}
+  .ref-item img,.ref-item video{display:block;width:120px;height:80px;object-fit:cover;background:#060911}
+  .ref-item .ref-name{display:block;padding:5px 7px;font-size:11px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .ref-item button{position:absolute;top:4px;right:4px;padding:2px 7px}
+
   /* ---------- Notice bars ---------- */
   #toasts{position:fixed;right:20px;bottom:20px;z-index:99;display:flex;flex-direction:column;gap:9px;align-items:flex-end}
   .toast{background:var(--panel);border:1px solid var(--line);border-left:3px solid var(--accent);border-radius:10px;padding:11px 15px;font-size:13px;max-width:380px;box-shadow:0 12px 34px rgba(0,0,0,.55);animation:slide .2s ease}
@@ -621,6 +629,16 @@
         <div style="max-width:140px"><label>Aspect ratio</label>
           <select id="imgSize"><option>1:1</option><option>16:9</option><option>9:16</option><option>4:3</option><option>3:4</option></select></div>
       </div>
+      <div style="margin-top:12px"><label>Reference image (optional)</label>
+        <div class="hint">The model keeps the character / style from the reference image. Paste an image URL, or pick files from your computer.</div>
+        <div class="row" style="margin-top:6px">
+          <div style="flex:3"><input type="text" id="imgRefUrl" placeholder="https://example.com/character.png"></div>
+          <div><button class="ghost" onclick="addRefUrl('img')">Add URL</button></div>
+          <div><button class="ghost" onclick="$('imgRefFile').click()">Choose files…</button>
+            <input type="file" id="imgRefFile" accept="image/*" multiple hidden onchange="addRefFiles(this,'img')"></div>
+        </div>
+        <div class="ref-list" id="imgRefList"></div>
+      </div>
       <div style="margin-top:12px"><button class="primary-lg" id="imgBtn" onclick="runImage()">Generate image</button></div>
       <div class="result" id="imgRes"></div>
     </div>
@@ -635,6 +653,26 @@
           <input type="number" id="vidDur" value="5" min="1" max="30"></div>
         <div style="max-width:140px"><label>Aspect ratio</label>
           <select id="vidSize"><option>16:9</option><option>9:16</option><option>1:1</option></select></div>
+      </div>
+      <div style="margin-top:12px"><label>Reference image (optional)</label>
+        <div class="hint">First frame / character: the model keeps the person or character from this image.</div>
+        <div class="row" style="margin-top:6px">
+          <div style="flex:3"><input type="text" id="vidImgRefUrl" placeholder="https://example.com/character.png"></div>
+          <div><button class="ghost" onclick="addRefUrl('vidImg')">Add URL</button></div>
+          <div><button class="ghost" onclick="$('vidImgRefFile').click()">Choose files…</button>
+            <input type="file" id="vidImgRefFile" accept="image/*" multiple hidden onchange="addRefFiles(this,'vidImg')"></div>
+        </div>
+        <div class="ref-list" id="vidImgRefList"></div>
+      </div>
+      <div style="margin-top:12px"><label>Reference video (optional)</label>
+        <div class="hint">Motion reference: the model copies the movement from this video while keeping the character from the reference image above.</div>
+        <div class="row" style="margin-top:6px">
+          <div style="flex:3"><input type="text" id="vidRefUrl" placeholder="https://example.com/dance.mp4"></div>
+          <div><button class="ghost" onclick="addRefUrl('vid')">Add URL</button></div>
+          <div><button class="ghost" onclick="$('vidRefFile').click()">Choose file…</button>
+            <input type="file" id="vidRefFile" accept="video/*" hidden onchange="addRefFiles(this,'vid')"></div>
+        </div>
+        <div class="ref-list" id="vidRefList"></div>
       </div>
       <div style="margin-top:12px"><button class="primary-lg" id="vidBtn" onclick="runVideo()">Generate video</button></div>
       <div class="result" id="vidRes"></div>
@@ -1083,6 +1121,18 @@ const I18N_EN = {
   "Asynchronous task, usually done in 60–120 seconds; the page polls progress automatically.": "Asynchronous task, usually done in 60–120 seconds; the page polls progress automatically.",
   "Duration (s)": "Duration (s)",
   "Generate video": "Generate video",
+  "Reference image (optional)": "Reference image (optional)",
+  "The model keeps the character / style from the reference image. Paste an image URL, or pick files from your computer.": "The model keeps the character / style from the reference image. Paste an image URL, or pick files from your computer.",
+  "First frame / character: the model keeps the person or character from this image.": "First frame / character: the model keeps the person or character from this image.",
+  "Reference video (optional)": "Reference video (optional)",
+  "Motion reference: the model copies the movement from this video while keeping the character from the reference image above.": "Motion reference: the model copies the movement from this video while keeping the character from the reference image above.",
+  "Add URL": "Add URL",
+  "Choose files…": "Choose files…",
+  "Choose file…": "Choose file…",
+  "Please enter a URL first": "Please enter a URL first",
+  "Please enter a valid http(s) or data: URL": "Please enter a valid http(s) or data: URL",
+  "At most 10 reference items in total": "At most 10 reference items in total",
+  "Remove": "Remove",
   "Integration guide": "Integration guide",
   "1. Available models": "1. Available models",
   "Model ID": "Model ID",
@@ -2585,6 +2635,68 @@ async function loadMedia(){
 }
 
 /* ================= Online test ================= */
+/* ================= API Playground references ================= */
+/* One entry per attached reference: {kind:'url'|'file', value, name, size?, type?}.
+   value is what goes into the request: the raw URL for URL inputs, a
+   data: URL for picked files. The server caps references at 10 items /
+   100 MB in total, so the client enforces the same 10-item cap. */
+const MAX_PLAY_REFS = 10;
+const imgRefs = [];
+const vidImgRefs = [];
+const vidRefs = [];
+const _refGroups = {
+  img:    {list: imgRefs,    input: 'imgRefUrl',    box: 'imgRefList',    isVideo: false},
+  vidImg: {list: vidImgRefs, input: 'vidImgRefUrl', box: 'vidImgRefList', isVideo: false},
+  vid:    {list: vidRefs,    input: 'vidRefUrl',    box: 'vidRefList',    isVideo: true},
+};
+function _refTotal(which){
+  // Image card: its own list. Video card: images + videos share one cap.
+  return which === 'img' ? imgRefs.length : vidImgRefs.length + vidRefs.length;
+}
+function addRefUrl(which){
+  const g = _refGroups[which];
+  const url = $(g.input).value.trim();
+  if (!url) return toast('Please enter a URL first', 'warn');
+  if (!/^(https?:\/\/|data:)/i.test(url)) return toast('Please enter a valid http(s) or data: URL', 'warn');
+  if (_refTotal(which) >= MAX_PLAY_REFS) return toast('At most 10 reference items in total', 'warn');
+  g.list.push({kind: 'url', value: url, name: url});
+  $(g.input).value = '';
+  renderRefs(which);
+}
+function addRefFiles(input, which){
+  const files = Array.from(input.files || []);
+  input.value = '';
+  if (!files.length) return;
+  const g = _refGroups[which];
+  const room = Math.max(MAX_PLAY_REFS - _refTotal(which), 0);
+  const take = files.slice(0, room);
+  if (take.length < files.length) toast('At most 10 reference items in total', 'warn');
+  take.forEach(f => {
+    const rd = new FileReader();
+    rd.onload = () => {
+      g.list.push({kind: 'file', value: rd.result, name: f.name, size: f.size, type: f.type});
+      renderRefs(which);
+    };
+    rd.onerror = () => toast('Could not read ' + f.name, 'warn');
+    rd.readAsDataURL(f);
+  });
+}
+function removeRef(which, i){
+  _refGroups[which].list.splice(i, 1);
+  renderRefs(which);
+}
+function renderRefs(which){
+  const g = _refGroups[which];
+  $(g.box).innerHTML = g.list.map((it, i) => {
+    const media = g.isVideo
+      ? `<video src="${esc(it.value)}" preload="metadata" muted playsinline></video>`
+      : `<img src="${esc(it.value)}" alt="">`;
+    const meta = it.size != null ? esc(it.name) + ' · ' + fmtBytes(it.size) : esc(it.name);
+    return `<div class="ref-item">${media}<span class="ref-name" title="${esc(it.name)}">${meta}</span>` +
+      `<button class="ghost mini" onclick="removeRef('${which}',${i})" title="Remove">✕</button></div>`;
+  }).join('');
+}
+
 async function runImage(){
   const btn = $('imgBtn'), box = $('imgRes');
   const prompt = $('imgPrompt').value.trim();
@@ -2594,8 +2706,10 @@ async function runImage(){
   box.innerHTML = '<span class="spin"></span>Submitting image task; status will be polled during generation…';
   const t0 = Date.now();
   try{
+    const body = {prompt, size: $('imgSize').value, timeout:600};
+    if (imgRefs.length) body.images = imgRefs.map(r => r.value);
     let r = await api('/v1/images/tasks', {method:'POST',
-      body: JSON.stringify({prompt, size: $('imgSize').value, timeout:600})});
+      body: JSON.stringify(body)});
     const taskId = r.id;
     const deadline = Date.now() + 15 * 60 * 1000;
     let failures = 0;
@@ -2631,8 +2745,10 @@ async function runVideo(){
   box.innerHTML = '<span class="spin"></span>Creating video task…';
   const t0 = Date.now();
   try{
-    const t = await api('/v1/videos', {method:'POST', body: JSON.stringify({
-      prompt, duration: parseInt($('vidDur').value) || 5, size: $('vidSize').value})});
+    const body = {prompt, duration: parseInt($('vidDur').value) || 5, size: $('vidSize').value};
+    if (vidImgRefs.length) body.images = vidImgRefs.map(r => r.value);
+    if (vidRefs.length) body.videos = vidRefs.map(r => r.value);
+    const t = await api('/v1/videos', {method:'POST', body: JSON.stringify(body)});
     const tick = async () => {
       const s = await api('/v1/videos/' + t.id);
       const el = ((Date.now()-t0)/1000).toFixed(0);
