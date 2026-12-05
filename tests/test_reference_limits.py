@@ -77,7 +77,7 @@ with tempfile.TemporaryDirectory() as home:
     try:
         engine._attach_images([valid] * (app.MAX_REFERENCE_IMAGES + 1))
     except app.MuseGenerationError as exc:
-        assert f"at most {app.MAX_REFERENCE_IMAGES}" in str(exc)
+        assert f"At most {app.MAX_REFERENCE_IMAGES}" in str(exc)
     else:
         raise AssertionError("more references than the limit were accepted")
 
@@ -174,6 +174,6 @@ asyncio.run(expect_endpoint_400(total_request, f"{app.MAX_REFERENCE_TOTAL_BYTES 
 
 count_request = FakeMultipartRequest(FakeForm(
     ["x"] * (app.MAX_REFERENCE_IMAGES + 1), prompt="x"))
-asyncio.run(expect_endpoint_400(count_request, f"at most {app.MAX_REFERENCE_IMAGES}"))
+asyncio.run(expect_endpoint_400(count_request, f"At most {app.MAX_REFERENCE_IMAGES}"))
 
 print("PASS: endpoint JSON conflicts plus multipart count, per-file and total byte limits")

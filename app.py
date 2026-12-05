@@ -1140,7 +1140,7 @@ _KIND_LABELS = {"image": ("", "image"), "video": ("", "video"),
 
 def _describe_kinds(kinds: list[str]) -> str:
     counts = collections.Counter(kinds)
-    return "、".join(f"{counts[k]} {_KIND_LABELS[k][0]}{_KIND_LABELS[k][1]}"
+    return ", ".join(f"{counts[k]} {_KIND_LABELS[k][0]}{_KIND_LABELS[k][1]}"
                     for k in ("image", "video", "audio", "document") if counts[k])
 
 
@@ -1195,7 +1195,7 @@ def build_image_prompt(r: ImageRequest, kinds: list[str] | None = None) -> str:
 
     if r.extra:
         parts.append(r.extra)
-    return "，".join(parts)
+    return ", ".join(parts)
 
 
 def _content_text(content) -> str:
@@ -1257,7 +1257,7 @@ def build_chat_prompt(messages: list[ChatMessage]) -> str:
         parts.append(f"Background and task setup:\n{sys_text}")
     for role, text in turns:
         label = "Assistant" if role == "assistant" else "User"
-        parts.append(f"{label}：\n{text}")
+        parts.append(f"{label}:\n{text}")
     return "\n\n".join(parts)
 
 
@@ -1443,7 +1443,7 @@ def build_video_prompt(r: VideoRequest, kinds: list[str] | None = None) -> str:
         parts.append(f"Quality spec: {r.resolution}")
     if r.extra:
         parts.append(r.extra)
-    return "，".join(parts)
+    return ", ".join(parts)
 
 
 def media_url(name: str) -> str:
