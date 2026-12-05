@@ -28,8 +28,15 @@ for attempt in {1..15}; do
 done
 
 if ! tailscale ip -4 >/dev/null 2>&1; then
-  echo "tailscaled did not become ready. Log: /tmp/tailscaled.log" >&2
-  exit 1
+  # Not logged in yet is NOT fatal: the auth-key login below is exactly
+  # what brings a logged-out node back. Only give up when no key is
+  # available to log in with.
+  if [ -z "${TAILSCALE_AUTHKEY:-}" ] && [ ! -f "$HOME/.config/tailscale-authkey" ]; then
+    echo "tailscaled did not become ready and no auth key is available (set TAILSCALE_AUTHKEY)." >&2
+    echo "Log: /tmp/tailscaled.log" >&2
+    exit 1
+  fi
+  echo "Not logged in yet — will log in with the auth key below."
 fi
 
 AUTHKEY="${TAILSCALE_AUTHKEY:-}"
@@ -44,6 +51,11 @@ if [ -n "$AUTHKEY" ]; then
 else
   echo "No auth key found (set TAILSCALE_AUTHKEY); connecting interactively..."
   sudo tailscale up --ssh --advertise-exit-node
+fi
+
+if ! tailscale ip -4 >/dev/null 2>&1; then
+  echo "tailscale up did not connect. Check the auth key and /tmp/tailscaled.log" >&2
+  exit 1
 fi
 
 echo "Advertising this Codespace as an exit node..."
