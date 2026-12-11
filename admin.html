@@ -2313,6 +2313,10 @@ function openLogin(id){
   loginSessionId = null;
   loginBusy = false;
   $('loginForm').reset();
+  // The account label is its muse.ai email — pre-fill it so the user
+  // only has to confirm and request the code.
+  const acc = accounts.find(a => a.id === id);
+  if (acc && acc.label && acc.label.includes('@')) $('loginEmail').value = acc.label;
   $('loginStep1').hidden = false;
   $('loginStep2').hidden = true;
   $('loginSubmit').textContent = 'Send code';
