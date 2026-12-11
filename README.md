@@ -96,8 +96,8 @@ Field-tested on a 2 vCPU / 2 GB VPS (v1.6.12, bare-metal systemd deployment).
 
 ## 🌟 Core Features
 
-- 💬 **Standard Chat API (Chat Completions & Responses API)**
-  - Fully compatible with the `/v1/chat/completions` standard protocol and `/v1/responses`, which the new Codex uses by default.
+- 💬 **Standard Chat API (Chat Completions, Responses & Anthropic Messages API)**
+  - Compatible with `/v1/chat/completions`, `/v1/responses` (the new Codex default), and Anthropic `/v1/messages` (plain-text chat, supports `x-api-key` auth; no structured tool calls).
   - Natively supports SSE streaming typewriter output (`stream=True`) and synchronous full responses, with warm-tab and Noise WebSocket tunnel affinity reuse, **with only a 2-3 second first-token delay in continuous conversation**.
   - Supports multi-turn conversation context and System Prompt settings.
   - Built-in smart model alias mapping: common model names such as `gpt-4o`, `gpt-5`, `claude-sonnet-4`, and `deepseek-chat` are automatically routed.
@@ -290,6 +290,7 @@ All protected endpoints require this in the Header:
 ```http
 Authorization: Bearer <your-MUSE2API_KEY>
 ```
+Anthropic-protocol clients can also use `x-api-key: <your-MUSE2API_KEY>`.
 
 ### 1. Chat Completions
 
@@ -304,6 +305,32 @@ curl -X POST "http://localhost:18610/v1/chat/completions" \
     ],
     "stream": false
   }'
+```
+
+### 1.1 Anthropic Messages API (`/v1/messages`)
+
+Anthropic `/v1/messages` compatible endpoint, supporting streaming (SSE) and non-streaming responses. Auth accepts `x-api-key` or `Authorization: Bearer`.
+
+> **Capability boundary**: like `/v1/responses`, `/v1/messages` **supports plain-text chat only, not structured tool calls**. Historical `tool_use` / `tool_result` content blocks in the request are only flattened into plain-text context; the `tools` definition is not processed, and the output always returns plain-text blocks (`text` / `text_delta`) with `stop_reason: "end_turn"`. It is therefore **not suitable for agent scenarios that depend on a structured `tool_use` loop** (such as Claude Code / Cursor Agent tool execution), only for plain-text chat.
+
+```bash
+curl -X POST "http://localhost:18610/v1/messages" \
+  -H "x-api-key: <your-MUSE2API_KEY>" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "claude-sonnet-4",
+    "max_tokens": 1024,
+    "messages": [
+      {"role": "user", "content": "Introduce FastAPI in three sentences"}
+    ],
+    "stream": false
+  }'
+```
+
+Offline regression check (no real account or network needed):
+
+```bash
+python tests/test_anthropic_messages.py
 ```
 
 ### 2. Text-to-Image (Image Generation)
@@ -439,6 +466,13 @@ curl -X POST "http://localhost:18610/v1/videos"   -H "Authorization: Bearer m2a_
     "size": "16:9"
   }'
 ```
+
+- **Step 3: fetch the finished video (OpenAI Videos compatible)**
+  ```bash
+  curl -L "http://localhost:18610/v1/videos/task_xyz789/content" \
+    -H "Authorization: Bearer <your-MUSE2API_KEY>" -o out.mp4
+  ```
+  Returns the task result as `video/mp4` (supports HEAD and Range for progressive download). Unknown tasks, unfinished tasks, missing files, and non-video tasks return 404.
 
 Nginx reverse proxy needs `client_max_body_size` set to around 200M, otherwise large assets will be rejected with 413.
 

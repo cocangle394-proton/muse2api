@@ -120,7 +120,7 @@ class Config:
         default_factory=lambda: _env("MUSE2API_TOOL_PROTOCOL", "0").strip() != "0")
 
     # Usage estimation (off by default). The muse.ai web page returns no token counts, so usage is all 0 by default.
-    # With MUSE2API_ESTIMATE_USAGE=1, chat endpoints (/v1/chat/completions, /v1/responses)
+    # With MUSE2API_ESTIMATE_USAGE=1, chat endpoints (/v1/chat/completions, /v1/responses, /v1/messages)
     # estimate tokens by character: 1 per CJK character, 1 per 4 other characters; responses carry an
     # X-Muse2api-Usage: estimated header as a reminder that this is an estimate, not upstream metering.
     estimate_usage: bool = field(
