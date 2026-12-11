@@ -68,6 +68,11 @@ for _env_file in "$SCRIPT_DIR/.env.storage" "$SCRIPT_DIR/.env.r2"; do
 done
 
 STORAGE_PROVIDER="${STORAGE_PROVIDER:-b2}"
+# rclone 1.60.1 fails when the Hatch egress CA bundle vars are set
+# (LoadCustomCABundleError: unable to load custom CA bundle). Unset them
+# so rclone/curl use the system CA bundle, which already includes the
+# egress CA. Without this, backup/restore/status all fail on the Muse VM.
+unset SSL_CERT_FILE CURL_CA_BUNDLE AWS_CA_BUNDLE REQUESTS_CA_BUNDLE
 # R2_BUCKET / R2_REMOTE are accepted as aliases for the generic names.
 STORAGE_BUCKET="${STORAGE_BUCKET:-${R2_BUCKET:-muse2api-data}}"
 STORAGE_REMOTE="${STORAGE_REMOTE:-${R2_REMOTE:-storage}}"
