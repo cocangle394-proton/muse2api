@@ -1,6 +1,7 @@
 """Account pool and task storage (JSON on disk, atomic writes)."""
 from __future__ import annotations
 
+import copy
 import json
 import os
 import tempfile
@@ -96,6 +97,21 @@ def _write(path: str, obj):
             os.unlink(tmp)
 
 
+# Global default network proxy, stored in data/default-proxy.json.
+# The file is local machine config: it lives under data/ so it survives
+# container recreates, but it is NOT part of backups (see DATA_SYNC.md),
+# so a restored machine starts with a direct connection.
+DEFAULT_PROXY_FILENAME = "default-proxy.json"
+
+
+def _load_default_proxy(path: str) -> dict | None:
+    """Read the default proxy dict; a missing or malformed file means none."""
+    value = _read(path, None)
+    if isinstance(value, dict) and isinstance(value.get("server"), str) and value["server"]:
+        return value
+    return None
+
+
 class Store:
     def __init__(self, cfg):
         self.cfg = cfg
@@ -105,6 +121,8 @@ class Store:
             if _is_pos(ce.get("hatch_vml")):
                 a["expires_at"] = int(ce["hatch_vml"])
         self.tasks: dict[str, dict] = _read(cfg.tasks_file, {})
+        self.default_proxy_file = os.path.join(cfg.data_dir, DEFAULT_PROXY_FILENAME)
+        self._default_proxy = _load_default_proxy(self.default_proxy_file)
 
     def reload(self):
         """Re-read accounts and tasks from disk (used after a first-run
@@ -117,6 +135,25 @@ class Store:
                 if _is_pos(ce.get("hatch_vml")):
                     a["expires_at"] = int(ce["hatch_vml"])
             self.tasks = _read(self.cfg.tasks_file, {})
+            self._default_proxy = _load_default_proxy(self.default_proxy_file)
+
+    def get_default_proxy(self) -> dict | None:
+        """The global default network proxy, or None for a direct connection.
+
+        Accounts without their own proxy use this. The file is local
+        machine config and is never included in backups.
+        """
+        with _LOCK:
+            return copy.deepcopy(self._default_proxy)
+
+    def set_default_proxy(self, proxy: dict | None) -> None:
+        """Save the global default network proxy; None clears it (removes the file)."""
+        with _LOCK:
+            if proxy is not None:
+                _write(self.default_proxy_file, proxy)
+            elif os.path.isfile(self.default_proxy_file):
+                os.unlink(self.default_proxy_file)
+            self._default_proxy = copy.deepcopy(proxy)
 
     # ---------- Accounts ----------
     def add_account(self, cookies: dict, label: str = "",

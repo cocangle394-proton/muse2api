@@ -204,6 +204,41 @@ How the proxy works in this project:
   Both the browser and the HTTP session checks go through the proxy.
   If the proxy dies, the account errors — it does not fall back to
   a direct connection.
+
+### 8.1 Default network (added 2026-12-11)
+
+- **What it is.** One global default proxy for the whole machine.
+  Accounts without their own proxy use it; accounts with their own
+  proxy keep using that one. Resolution order everywhere (generation,
+  session renewal, keep-alive, login, proxy test): account proxy →
+  default network → direct connection. There is no "force direct"
+  per-account option in v1: an account with no proxy always follows
+  the default when one is set.
+- **Where it lives.** `data/default-proxy.json` (the proxy dict, or
+  absent when no default is set). It is local machine config: it
+  survives container recreates (it is under `data/`), it is
+  gitignored, and it is **never included in backups** — the backup
+  allowlist is still exactly `.env`, `data/accounts.json`,
+  `data/mail_accounts.txt`, `data/generation-queue.json`. A machine
+  restored from a backup therefore starts with direct connections.
+- **Admin.** Account Pool tab → "Default network" card (server,
+  username, password; an empty server clears it), or the API:
+  `GET /admin/default-proxy` returns the public view (`server`,
+  `username`, `has_password` — never the password) and
+  `PUT /admin/default-proxy` takes an `AccountProxy` object or
+  `null` to clear. The password rule mirrors the per-account proxy:
+  changing the server or username without the password is rejected;
+  leaving the password blank keeps the saved one when both are
+  unchanged. The account table shows each account's effective route:
+  its own proxy server, `<server> (default)`, or `Direct`.
+- **Migration.** On a Muse VM: set the default once, then clear the
+  per-account proxies so those accounts inherit it; from then on only
+  the default ever needs updating. On a new VPS: nothing to change —
+  the default file is not in the backup, so restored accounts go
+  direct with zero edits. Code: `resolve_proxy(account)` in `app.py`
+  is the single resolver; `Store.get_default_proxy()` /
+  `set_default_proxy()` in `store.py` own the file. Tests:
+  `tests/test_default_proxy.py`.
 - On a Muse VM, enter the proxy **by IP address, not by hostname**:
   the VM's DNS cannot resolve unfamiliar domains (muse.ai does not
   resolve), while direct TCP out to the internet works.
@@ -222,8 +257,8 @@ How the proxy works in this project:
   each time.
 - Without Tailscale, the same thing works with any public SOCKS5
   proxy by IP: run `microsocks` (or equivalent) on a machine with a
-  public IP, or use a proxy service, and set that address on each
-  enabled account. Tailscale is a convenience here, not a
+  public IP, or use a proxy service, and set that address as the
+  default network (§8.1) or on each enabled account. Tailscale is a convenience here, not a
   requirement — but losing it means you must arrange another way to
   manage the machine remotely and another proxy.
 - **trycloudflare does not work from a Muse VM** (verified
@@ -301,13 +336,13 @@ human-verification step or wrong credentials returns a 502 with a
 clear message instead of hanging. Email, password and code are only
 used for that one login: never stored, logged, or returned.
 
-Egress: the login uses the account's configured proxy when it has one,
-otherwise a direct connection over the default network — there is no
+Egress: the login uses the account's resolved proxy — its own proxy,
+else the default network (§8.1), else a direct connection — there is no
 separate login proxy. (The old `MUSE2API_LOGIN_PROXY` default,
 `socks5://100.87.63.38:1080`, died with its host on 2026-12-02 and
-was removed on 2026-12-03: an account without a proxy now logs in
-directly, and on a machine without a direct route to muse.ai such a
-login fails until a proxy is set on that account.)
+was removed on 2026-12-03: an account with no proxy of its own and no
+default network logs in directly, and on a machine without a direct
+route to muse.ai such a login fails until a proxy is set.)
 Driver: `muse_login.py` (`LoginSession` / `start_login`); its selectors
 are best-effort from public guides (identifier-first Meta Account flow:
 email/phone → Continue → password or verification code), NOT verified

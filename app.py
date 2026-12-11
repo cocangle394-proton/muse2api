@@ -64,7 +64,7 @@ from engine import MuseProxyError, MuseServiceBusyError, MuseSessionUnavailable
 from muse_login import start_login
 from store import Store, account_expiry, min_expiry
 from generation_timing import QueuePolicy, QueueSettings, TaskTiming
-from proxy import normalize_server, request_proxy_context, split_proxy_url
+from proxy import normalize_server, public_proxy, request_proxy_context, split_proxy_url
 from thumbnails import (VIDEO_FORMATS, ThumbnailUnavailable, clear_thumbnail,
                         source_version, video_thumbnail)
 
@@ -146,7 +146,20 @@ app.add_middleware(CORSMiddleware,
 
 store = Store(CFG)
 engine = MuseEngine(CFG)
-engine.proxy_resolver = lambda aid: (store.get_account(aid) or {}).get("proxy")
+
+
+def resolve_proxy(account: dict | None) -> dict | None:
+    """Effective proxy for an account: its own proxy wins, otherwise the
+    global default network, otherwise a direct connection (None).
+    A None account (e.g. a brand-new login with no account yet) resolves
+    to the default. This is the single place the fallback is decided;
+    every proxy choke point below goes through it."""
+    if account and account.get("proxy"):
+        return account["proxy"]
+    return store.get_default_proxy()
+
+
+engine.proxy_resolver = lambda aid: resolve_proxy(store.get_account(aid))
 
 
 class ConcurrencyLock:
@@ -251,7 +264,7 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 def _bind_account_proxy(account: dict):
     """Pin the selected account's route for the whole operation, including retries."""
     if hasattr(engine, "_ensure_local"):
-        engine._ensure_local().proxy_snapshot = copy.deepcopy(account.get("proxy")) or None
+        engine._ensure_local().proxy_snapshot = copy.deepcopy(resolve_proxy(account)) or None
 
 
 def _clear_account_proxy():
@@ -266,7 +279,7 @@ def _account_proxy(account: dict):
         local = engine._ensure_local()
         if hasattr(local, "proxy_snapshot"):
             return local.proxy_snapshot
-    return account.get("proxy")
+    return resolve_proxy(account)
 
 
 @contextmanager
@@ -2490,6 +2503,32 @@ def save_generation_queue(req: QueueSettings, _=Depends(auth)):
     QUEUE_POLICY.save(req)
     return QUEUE_POLICY.settings()
 
+
+# ------------------------- Admin: default network -------------------------
+@app.get("/admin/default-proxy")
+def get_default_proxy(_=Depends(auth)):
+    """The global default network proxy (public view; the password is never returned)."""
+    return {"proxy": public_proxy(store.get_default_proxy())}
+
+
+@app.put("/admin/default-proxy")
+def set_default_proxy(req: AccountProxy | None = None, _=Depends(auth)):
+    """Set the global default network proxy, or clear it with a null body.
+
+    Accounts without their own proxy use this; clearing it restores
+    direct connections for them. The password rule mirrors the
+    per-account proxy update: changing the server or username without
+    the password is rejected, leaving the password blank keeps the
+    saved one when both are unchanged. The value is stored in
+    data/default-proxy.json (local machine config, never backed up).
+    """
+    if req is None:
+        store.set_default_proxy(None)
+        return {"proxy": None}
+    proxy = req.configuration(store.get_default_proxy())
+    store.set_default_proxy(proxy)
+    return {"proxy": public_proxy(proxy)}
+
 @app.get("/v1/media/{name}/thumbnail")
 def get_media_thumbnail(name: str):
     try:
@@ -2623,7 +2662,7 @@ def test_account_proxy(aid: str, req: ProxyTestRequest | None = None, _=Depends(
     with _account_operation(aid) as acc:
         proxy = req.proxy.configuration(acc.get("proxy")) if req is not None else _account_proxy(acc)
         if not proxy:
-            raise HTTPException(400, "Enter a proxy link or save this account's proxy first")
+            raise HTTPException(400, "Enter a proxy link, save this account's proxy, or set a default network first")
         identity = _proxy_test_identity(proxy, acc.get("cookies"))
         result = {"ok": False, "proxy_configured": True, "proxy_reachable": False,
                   "exit_ip": None, "session_ok": None, "workspace_status": None}
@@ -2884,7 +2923,8 @@ async def login_new_account(payload: dict = Body(...), _=Depends(auth)):
 
     Same driver and pending-session machinery as
     /admin/accounts/{id}/login, but there is no account yet: the login
-    runs direct (a new account has no proxy), and on success the cookies
+    uses the default network when one is set, else a direct connection
+    (a new account has no proxy of its own), and on success the cookies
     either refresh the account whose label equals the email or create a
     new enabled account labelled with the email. Step 1: {email,
     password?} drives the login to the code step and returns
@@ -2909,7 +2949,7 @@ async def login_new_account(payload: dict = Body(...), _=Depends(auth)):
     def _probe():
         with GEN_LOCK:
             session = start_login(engine, email, password or None,
-                                  proxy=None)
+                                  proxy=resolve_proxy(None))
             try:
                 status, fresh = session.advance()
             except Exception:

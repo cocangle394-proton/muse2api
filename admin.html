@@ -367,6 +367,33 @@
       </div>
     </div>
 
+    <div class="card" id="defaultNetworkPanel">
+      <h3>Default network</h3>
+      <div class="hint">Accounts without their own proxy use this network. Leave it empty and those accounts connect directly. A per-account proxy always wins over the default. The default is stored on this machine only and is never included in backups.</div>
+      <form id="defaultProxyForm" onsubmit="event.preventDefault();saveDefaultProxy()">
+        <div class="row">
+          <div style="flex:3">
+            <label for="defaultProxyServer">Proxy address or full URL (empty = direct connection)</label>
+            <input id="defaultProxyServer" type="text" placeholder="socks5://user:password@proxy.example.com:1080" autocomplete="off" spellcheck="false">
+          </div>
+          <div style="max-width:230px">
+            <label for="defaultProxyUsername">Proxy username (optional)</label>
+            <input id="defaultProxyUsername" type="text" autocomplete="off" spellcheck="false">
+          </div>
+          <div style="max-width:230px">
+            <label for="defaultProxyPassword">Proxy password</label>
+            <input id="defaultProxyPassword" type="password" autocomplete="new-password">
+          </div>
+        </div>
+        <p class="hint">The saved password is never shown. Leave it blank to keep it when the server and username are unchanged; enter it again after changing either.</p>
+        <div style="display:flex;align-items:center;gap:12px;margin-top:12px;flex-wrap:wrap">
+          <button id="defaultProxySave" type="submit">Save default network</button>
+          <button type="button" class="danger" id="defaultProxyClear" onclick="clearDefaultProxy()">Clear (direct connection)</button>
+          <span class="hint" id="defaultProxySummary"></span>
+        </div>
+      </form>
+    </div>
+
     <div class="stats">
       <div class="stat b"><div class="k">Total accounts</div><div class="v" id="sTotal">0</div></div>
       <div class="stat g"><div class="k">Available</div><div class="v" id="sOk">0</div></div>
@@ -1932,7 +1959,52 @@ function proxyStatus(account){
   return '<div class="proxy-summary" title="' + esc(title) + '">' + esc(t(label)) + '</div>';
 }
 
+/* Default network: the effective route of an account — its own proxy,
+   the global default, or a direct connection. */
+let defaultProxy = null;
+function accountRoute(a){
+  if (a.proxy) return a.proxy.server;
+  if (defaultProxy) return defaultProxy.server + ' (default)';
+  return 'Direct';
+}
+async function loadDefaultProxy(){
+  try{
+    const d = await api('/admin/default-proxy');
+    defaultProxy = d.proxy || null;
+  }catch(e){ defaultProxy = null; }
+  const serverEl = $('defaultProxyServer');
+  if (!serverEl) return;
+  serverEl.value = defaultProxy?.server || '';
+  $('defaultProxyUsername').value = defaultProxy?.username || '';
+  $('defaultProxyPassword').value = '';
+  $('defaultProxySummary').textContent = defaultProxy
+    ? 'Current default: ' + defaultProxy.server + (defaultProxy.has_password ? ' (password saved)' : '')
+    : 'No default set — accounts without their own proxy connect directly.';
+  $('defaultProxyClear').disabled = !defaultProxy;
+}
+async function saveDefaultProxy(){
+  const server = $('defaultProxyServer').value.trim();
+  const body = server ? {server, username: $('defaultProxyUsername').value} : null;
+  if (body && $('defaultProxyPassword').value) body.password = $('defaultProxyPassword').value;
+  try{
+    await api('/admin/default-proxy', {method:'PUT', body: JSON.stringify(body)});
+    toast(server ? 'Default network saved' : 'Default network cleared', 'ok');
+    await loadDefaultProxy();
+    await loadPool();
+  }catch(e){ toast('Failed to save default network: ' + e.message, 'bad'); }
+}
+async function clearDefaultProxy(){
+  if (!defaultProxy) return;
+  try{
+    await api('/admin/default-proxy', {method:'PUT', body: JSON.stringify(null)});
+    toast('Default network cleared; accounts without their own proxy now connect directly', 'ok');
+    await loadDefaultProxy();
+    await loadPool();
+  }catch(e){ toast('Failed to clear default network: ' + e.message, 'bad'); }
+}
+
 async function loadPool(){
+  await loadDefaultProxy();
   try{
     const d = await api('/admin/accounts');
     accounts = d.accounts || [];
@@ -1977,7 +2049,7 @@ async function loadPool(){
                   : '<span class="badge warn">○ Untested</span>';
       const miss = a.essential_ok ? '' : ' <span class="badge bad" title="Core cookies missing; cannot generate">Missing core</span>';
       return `<tr>
-        <td><b>${esc(a.label)}</b><div class="mono ellip proxy-summary" title="${esc(a.proxy?.server || 'Default network')}">${esc(a.proxy?.server || 'Default network')}</div>${proxyStatus(a)}</td>
+        <td><b>${esc(a.label)}</b><div class="mono ellip proxy-summary" title="${esc(accountRoute(a))}">${esc(accountRoute(a))}</div>${proxyStatus(a)}</td>
         <td class="mono">${esc(a.id)}</td>
         <td>${badge}${miss}</td>
         <td>${expiryBadge(a)}</td>

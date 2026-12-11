@@ -65,6 +65,9 @@ Thumbs.db
 # Independent generation queue settings
 data/generation-queue.json
 
+# Default network proxy (may contain credentials) — local machine config, never backed up
+data/default-proxy.json
+
 # Backup artifacts (muse2api data sync — see DATA_SYNC.md)
 *.tar.gz.age
 *.age
