@@ -1272,6 +1272,7 @@ class MuseEngine:
         deadline = time.time() + timeout
         t_start = time.time()
         stable_src, stable_n = "", 0
+        tried_covers = set()
         last_txt, txt_stable = "", 0
         refusal_last, refusal_stable = "", 0
         seen_stop = False
@@ -1308,6 +1309,25 @@ class MuseEngine:
                     matching_atts.append(a)
 
             att = matching_atts[-1] if matching_atts else None
+            if not att and expect == "video":
+                # Cover-only video: the model finished, but muse.ai only shows
+                # the poster until the viewer is opened. Try once per cover to
+                # open the viewer and mount the real <video>; a cover that
+                # never mounts keeps waiting until the outer deadline.
+                cover = next((a for a in atts
+                              if "video" in (a.get("tid") or "").lower()
+                              and a.get("hasImg") and not a.get("hasVideo")
+                              and (a.get("src") or "")
+                              and (a.get("src") or "") not in baseline_sources), None)
+                if cover is not None:
+                    key = cover.get("src") or ""
+                    if key not in tried_covers:
+                        tried_covers.add(key)
+                        opener = getattr(self, "_open_video_viewer", None)
+                        if opener is not None:
+                            opened = opener(cover, deadline)
+                            if opened and (opened.get("vSrc") or "") not in baseline_sources:
+                                return opened
             if att:
                 src = att.get("src") or ""
                 v_src = att.get("vSrc") or ""
@@ -1698,6 +1718,38 @@ class MuseEngine:
       if(b.disabled||b.getAttribute('aria-disabled')==='true') return 'disabled';
       b.click(); return 'clicked';
     })(%s)"""
+    # Cover-only video (2026-12-11 OOTD test): muse.ai labels the attachment
+    # ...-presentation-video and shows only a poster <img> (blob: URL); the
+    # <video> element is mounted only after the viewer is opened. The wrapper
+    # (data-hatch-video-wrapper, role=button, aria-label "Open animated video
+    # <file>.mp4") opens that viewer. A synthetic el.click() did not mount it
+    # in the observed run, so open it with a real mouse click at its centre.
+    _VIDEO_WRAPPER_JS = r"""(function(src){
+      var img=[...document.querySelectorAll('img')].find(function(m){return (m.currentSrc||m.src||'')===src;});
+      if(!img) return null;
+      var box=img.closest('[data-testid^="hatch-chat-attachment-presentation-video"]')
+        || img.closest('[data-hatch-video-wrapper="true"]')
+        || img.closest('button,[role=button]');
+      if(!box) return null;
+      var r=box.getBoundingClientRect();
+      if(!r.width||!r.height) return null;
+      return JSON.stringify({x:Math.round(r.x+r.width/2),y:Math.round(r.y+r.height/2)});
+    })(%s)"""
+    # Any mounted <video> with a real source, excluding the Muse avatar/charm
+    # animation (its src is a blob: URL, so it is excluded by its ancestors
+    # and by size, not by URL text). Prefers the largest video on the page.
+    _VIDEO_MOUNTED_JS = r"""(function(){
+      var best=null;
+      document.querySelectorAll('video').forEach(function(v){
+        var s=v.currentSrc||v.src||'';
+        if(!s) return;
+        if(v.closest('[class*="charm"],[class*="avatar"],[class*="status-avatar"]')) return;
+        var w=v.videoWidth||0, h=v.videoHeight||0;
+        var area=w*h;
+        if(!best||area>best.area) best={src:s,w:w,h:h,area:area};
+      });
+      return JSON.stringify(best);
+    })()"""
     _VIEWER_IMG_JS = r"""(function(src, minW){
       var best=null;
       document.querySelectorAll('img').forEach(function(m){
@@ -1755,6 +1807,35 @@ class MuseEngine:
             self.page.js(self._CLOSE_VIEWER_JS)
         except Exception:  # noqa: BLE001
             pass
+
+    def _open_video_viewer(self, att: dict, deadline: float) -> dict | None:
+        """Open the viewer for a cover-only video attachment and wait for its
+        <video> element to mount. Returns the attachment enriched with the real
+        vSrc, or None. Never raises and never returns the cover as a result:
+        a poster image alone is not a finished video. The viewer is left open
+        so the mounted video stays available for extraction."""
+        try:
+            src = att.get("src") or ""
+            if not src:
+                return None
+            raw = self.page.js(self._VIDEO_WRAPPER_JS % json.dumps(src))
+            pt = json.loads(raw) if raw else None
+            if not pt or "x" not in pt or "y" not in pt:
+                return None
+            self._click_point(int(pt["x"]), int(pt["y"]))
+            end = min(time.time() + 20.0, deadline)
+            while time.time() < end:
+                time.sleep(0.5)
+                raw = self.page.js(self._VIDEO_MOUNTED_JS)
+                cur = json.loads(raw) if raw else None
+                if cur and cur.get("src"):
+                    return {**att, "vSrc": cur["src"], "src": cur["src"],
+                            "hasVideo": True,
+                            "w": cur.get("w") or att.get("w") or 0,
+                            "h": cur.get("h") or att.get("h") or 0}
+            return None
+        except Exception:  # noqa: BLE001
+            return None
 
     # ---------------- Download fallback ----------------
     def _download_fallback(self, src: str, timeout: int = 180) -> str | None:
