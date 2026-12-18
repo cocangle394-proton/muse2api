@@ -261,6 +261,17 @@ class AccountPoolManager:
                         )
                     raise MuseQuotaExhaustedError("No uncooled video account is available; try again later or import a new account")
 
+                # Fast-fail instead of waiting the whole queue budget when every
+                # live account was already tried for this task (retry with
+                # extra_exclude) and none is busy, so nothing can free up.
+                # Without this, a single-account task that fails on its only
+                # account would wait the full queue timeout before surfacing
+                # the original error.
+                if extra and not (self.busy_accounts & {a["id"] for a in live}) \
+                        and all(a["id"] in extra for a in live):
+                    raise MuseGenerationError(
+                        "No untried account is available; every account was already tried for this task")
+
                 self.cond.wait(timeout=0.5 if remaining is None else min(remaining, 0.5))
 
     def release(self, account_id: str | None):
