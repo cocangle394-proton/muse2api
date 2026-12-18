@@ -62,7 +62,8 @@ from engine import (ESSENTIAL_COOKIES, MAX_REFERENCE_IMAGE_BYTES,
                     MuseModelRefusalError, RefImageSafetyError, reference_kind)
 from engine import MuseProxyError, MuseServiceBusyError, MuseSessionUnavailable
 from muse_login import start_login
-from store import Store, account_expiry, min_expiry
+from store import (EPHEMERAL_AUTH_COOKIES, Store, account_expiry,
+                     clean_auth_cookies, min_expiry, needs_one_tap_renewal)
 from generation_timing import QueuePolicy, QueueSettings, TaskTiming
 from proxy import normalize_server, public_proxy, request_proxy_context, split_proxy_url
 from thumbnails import (VIDEO_FORMATS, ThumbnailUnavailable, clear_thumbnail,
@@ -771,9 +772,11 @@ def _persist_session_cookies(acc_id: str, cookies: dict, cookies_exp: dict | Non
     acc = store.get_account(acc_id)
     if not acc or not cookies:
         return
-    merged = {**(acc.get("cookies") or {}), **{k: v for k, v in cookies.items() if v}}
-    exps = {**(acc.get("cookies_exp") or {}),
-            **{k: v for k, v in (cookies_exp or {}).items() if v}}
+    merged, exps = clean_auth_cookies(
+        {**(acc.get("cookies") or {}), **{k: v for k, v in cookies.items() if v}},
+        {**(acc.get("cookies_exp") or {}),
+         **{k: v for k, v in (cookies_exp or {}).items() if v}},
+    )
     if merged == (acc.get("cookies") or {}) and exps == (acc.get("cookies_exp") or {}):
         return
     # synced_at / last_keepalive mean "session confirmed"; rotation alone does not.
@@ -795,7 +798,8 @@ def _renew_and_persist(acc_id: str, wake_vm: bool = True, force: bool = False) -
         int(acc.get("last_keepalive") or 0),
         int(engine._last_http_renew.get(acc_id, 0)),
     )
-    if not force and acc.get("ok") is True and (now - last_sync) < 600:
+    if (not force and acc.get("ok") is True and (now - last_sync) < 600
+            and not needs_one_tap_renewal(acc.get("cookies"), acc.get("cookies_exp"), now)):
         engine._last_http_renew[acc_id] = last_sync
         return acc
     try:
@@ -807,7 +811,10 @@ def _renew_and_persist(acc_id: str, wake_vm: bool = True, force: bool = False) -
                                  cookies_exp=res.get("cookies_exp"),
                                  ok=True if res.get("ok") else acc.get("ok"),
                                  synced_at=int(now))
-            store.touch_keepalive(acc_id, True, f"Session OK (VM: {res.get('vm_state') or 'RUNNING'})")
+            note = f"Session OK (VM: {res.get('vm_state') or 'RUNNING'})"
+            if res.get("one_tap_renewed"):
+                note += " · passwordless renewal 30d"
+            store.touch_keepalive(acc_id, True, note)
     except MuseAuthError as exc:
         store.mark(acc_id, False, str(exc))
         raise
@@ -1589,12 +1596,24 @@ def _sync_cookies(acc_id: str) -> dict:
         if not acc:
             return {"synced": 0}
         cur = dict(acc.get("cookies") or {})
-        new_vals = {k: v["value"] for k, v in live.items() if v.get("value")}
+        new_vals = {k: v["value"] for k, v in live.items()
+                    if v.get("value") and k not in EPHEMERAL_AUTH_COOKIES}
         # Expiry must be "merged", not "overwritten": a session cookie read back has expires -1,
         # and overwriting wholesale would wipe the existing expiry records (learned this the hard way in testing).
         exps = dict(acc.get("cookies_exp") or {})
-        exps.update({k: v["expires"] for k, v in live.items()
-                     if _pos(v.get("expires"))})
+        # Core auth cookies (hatch_sess / hatch_vml / one_tap / device / hatch_gw) are reissued only by
+        # the login or renewal flows: trust a browser-read expires only when the value actually rotated
+        # or when no prior record exists; the browser may report a stale value for a long-lived cookie.
+        core_auth = {"hatch_sess", "hatch_vml", "__Host-hatch_one_tap", "hatch_native_auth_device", "hatch_gw"}
+        for k, v in live.items():
+            exp = v.get("expires")
+            if not _pos(exp):
+                continue
+            if k in core_auth:
+                if (cur.get(k) != v.get("value")) or (k not in exps):
+                    exps[k] = exp
+            else:
+                exps[k] = exp
         changed = sum(1 for k, v in new_vals.items() if cur.get(k) != v)
         store.update_account(acc_id, cookies={**cur, **new_vals},
                              cookies_exp=exps, synced_at=int(time.time()))
@@ -3626,7 +3645,8 @@ def _probe_account_sync(aid: str, check_quota: bool = False) -> dict:
                 synced_at=int(time.time()),
             )
             vm_state = res.get("vm_state") or "RUNNING"
-            store.touch_keepalive(aid, True, f"Session valid · auto keepalive (VM: {vm_state})")
+            note = ("passwordless renewal 30d · " if res.get("one_tap_renewed") else "") + f"Session valid · auto keepalive (VM: {vm_state})"
+            store.touch_keepalive(aid, True, note)
             quota = acc.get("quota")
             if check_quota and GEN_LOCK.acquire(blocking=False):
                 try:
@@ -3651,6 +3671,9 @@ def _probe_account_sync(aid: str, check_quota: bool = False) -> dict:
                 "wake_ok": res.get("wake_ok"),
                 "expires_at": updated.get("expires_at"),
                 "quota": quota,
+                "one_tap_renewed": bool(res.get("one_tap_renewed")),
+                "sess_expires_at": (res.get("cookies_exp") or {}).get("hatch_sess"),
+                "onetap_expires_at": (res.get("cookies_exp") or {}).get("__Host-hatch_one_tap"),
             }
     except HTTPException as exc:
         return {"ok": False, "id": aid, "busy": exc.status_code == 409, "error": str(exc.detail)}
@@ -3696,6 +3719,7 @@ async def run_keepalive_all(force: bool = False) -> dict:
                     force
                     or not last_ka
                     or urgent
+                    or bool(a.get("one_tap_due"))
                     or ((now - last_ka) > 6 * 3600 and
                         (not exp_at or exp_at - now < 36 * 3600 or
                          a.get("ok") is not True))
@@ -3756,10 +3780,49 @@ def _warmup_browser_sync():
         GEN_LOCK.release()
 
 
+def _cleanup_storage_sync() -> dict:
+    """Recycle leftover temporary download directories, and optionally clean up media files older than MUSE2API_MEDIA_RETENTION_DAYS."""
+    now = time.time()
+    removed_temp = 0
+    removed_media = 0
+    dl_ttl = getattr(CFG, "download_temp_ttl", 7200) or 7200
+    if os.path.isdir(CFG.download_dir):
+        for name in os.listdir(CFG.download_dir):
+            p = os.path.join(CFG.download_dir, name)
+            try:
+                if now - os.stat(p).st_mtime > dl_ttl:
+                    if os.path.isdir(p):
+                        shutil.rmtree(p, ignore_errors=True)
+                    else:
+                        os.remove(p)
+                    removed_temp += 1
+            except OSError:
+                pass
+    retention_days = getattr(CFG, "media_retention_days", 0) or 0
+    if retention_days > 0 and os.path.isdir(CFG.media_dir):
+        cutoff = now - retention_days * 86400
+        for name in os.listdir(CFG.media_dir):
+            p = os.path.join(CFG.media_dir, name)
+            try:
+                if os.path.isfile(p) and os.stat(p).st_mtime < cutoff:
+                    os.remove(p)
+                    _clear_media_thumbnail(name)
+                    removed_media += 1
+            except OSError:
+                pass
+    if removed_temp or removed_media:
+        log.info("[Storage cleanup] Removed %d stale temp download items and %d expired media files", removed_temp, removed_media)
+    return {"removed_temp": removed_temp, "removed_media": removed_media}
+
+
 async def _keepalive_loop():
-    """Long-running background daemon: poll account health every 15 minutes and keep the VM warm, while silently syncing repo updates."""
-    log.info("[Auto-keepalive daemon] Started; check interval: 15 minutes")
+    """Long-running background daemon: poll account health every 15 minutes (48h VM lease + One-Tap 30d/90d auto session renewal) and keep the VM warm, while silently syncing repo updates."""
+    log.info("[Auto-keepalive daemon] Started; check interval: 15 minutes (One-Tap 30d/90d auto passwordless renewal enabled)")
     await asyncio.sleep(1)
+    try:
+        await asyncio.to_thread(_cleanup_storage_sync)
+    except Exception:
+        pass
     try:
         await asyncio.to_thread(_check_update_sync, True)
     except Exception:
@@ -3768,11 +3831,18 @@ async def _keepalive_loop():
         await asyncio.to_thread(_warmup_browser_sync)
     except Exception as e:  # noqa: BLE001
         log.warning("[Browser warmup] Error: %s", e)
+    tick = 0
     while True:
+        tick += 1
         try:
             await asyncio.to_thread(_check_update_sync, True)
         except Exception:
             pass
+        if tick % 4 == 0:
+            try:
+                await asyncio.to_thread(_cleanup_storage_sync)
+            except Exception:
+                pass
         try:
             await run_keepalive_all(force=False)
         except Exception as e:  # noqa: BLE001
@@ -4047,11 +4117,13 @@ async def admin_repo_push(payload: dict = Body(default={}), _=Depends(auth)):
         if st.stdout.strip():
             c_res = _git(["commit", "-m", msg])
             if c_res.returncode != 0:
-                raise HTTPException(500, f"Git commit failed: {c_res.stderr or c_res.stdout}")
+                err = re.sub(r"x-access-token:[^@\s]+@", "x-access-token:***@", c_res.stderr or c_res.stdout)
+                raise HTTPException(500, f"Git commit failed: {err}")
             committed = True
         p_res = _git(["push", "origin", "HEAD:main"], timeout=60)
         if p_res.returncode != 0:
             err = (p_res.stderr or p_res.stdout or "").strip()
+            err = re.sub(r"x-access-token:[^@\s]+@", "x-access-token:***@", err)
             raise HTTPException(500, f"Git push failed: {err[:300]}")
         _UPDATE_CACHE["ts"] = 0.0
         status = _check_update_sync(force=True)

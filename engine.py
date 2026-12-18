@@ -577,41 +577,305 @@ class MuseEngine:
             raise error("Cannot create an isolated browser session for this account; did not fall back to a shared tab or a direct connection") from None
 
     @staticmethod
-    def renew_session_http(cookies: dict, expires: dict | None = None,
-                           wake_vm: bool = True, proxy: dict | None = None) -> dict:
-        """Call muse.ai/api/session directly to renew hatch_vml (+48h) / hatch_sess (+30d) / hatch_gw (+1y),
-        and call /api/hatch/vm/wake as needed to wake the cloud workspace VM."""
+    def _harvest_response_cookies(resp, cur_cookies: dict, cur_exp: dict,
+                                  ignore_deletions: bool = False) -> bool:
+        """Harvest rotated cookies in raw Set-Cookie order (handles a response that
+        clears the old domain with Max-Age=0 before issuing new values, plus test-stub CookieJars)."""
+        from email.utils import parsedate_to_datetime
+        from http.cookies import SimpleCookie
+        from store import EPHEMERAL_AUTH_COOKIES
+
+        rotated = False
+        raw_list: list[str] = []
+        raw_obj = getattr(resp, "raw", None)
+        raw_headers = getattr(raw_obj, "headers", None)
+        if raw_headers is not None:
+            if hasattr(raw_headers, "getlist"):
+                raw_list = list(raw_headers.getlist("Set-Cookie") or [])
+            elif hasattr(raw_headers, "get_all"):
+                raw_list = list(raw_headers.get_all("Set-Cookie") or [])
+
+        if raw_list:
+            now_ts = int(time.time())
+            for header in raw_list:
+                sc = SimpleCookie()
+                try:
+                    sc.load(header)
+                except Exception:
+                    continue
+                for name, morsel in sc.items():
+                    val = morsel.value
+                    max_age = str(morsel["max-age"] or "").strip()
+                    expires_raw = str(morsel["expires"] or "").strip()
+                    is_delete = (
+                        val == ""
+                        or max_age == "0"
+                        or (max_age.lstrip("-").isdigit() and int(max_age) <= 0)
+                    )
+                    if is_delete:
+                        if not ignore_deletions:
+                            cur_cookies.pop(name, None)
+                            cur_exp.pop(name, None)
+                        continue
+                    if cur_cookies.get(name) != val and name not in EPHEMERAL_AUTH_COOKIES:
+                        rotated = True
+                    cur_cookies[name] = val
+                    exp_ts = None
+                    if max_age.isdigit():
+                        exp_ts = now_ts + int(max_age)
+                    elif expires_raw:
+                        try:
+                            exp_ts = int(parsedate_to_datetime(expires_raw).timestamp())
+                        except Exception:
+                            exp_ts = None
+                    if exp_ts and exp_ts > 0:
+                        cur_exp[name] = exp_ts
+            return rotated
+
+        for c in (getattr(resp, "cookies", None) or []):
+            if getattr(c, "value", None):
+                if cur_cookies.get(c.name) != c.value and c.name not in EPHEMERAL_AUTH_COOKIES:
+                    rotated = True
+                cur_cookies[c.name] = c.value
+            if getattr(c, "expires", None):
+                cur_exp[c.name] = int(float(c.expires))
+        return rotated
+
+    @staticmethod
+    def needs_one_tap_renewal(cookies: dict | None,
+                              expires: dict | None = None,
+                              now: float | None = None) -> bool:
+        from store import needs_one_tap_renewal as _needs
+        return _needs(cookies, expires, now)
+
+    @staticmethod
+    def _renew_one_tap_with_proxy(cookies: dict, expires: dict | None,
+                                  proxy: dict | None, proxy_options: dict) -> dict:
+        """Silently renew hatch_sess (+30d) / __Host-hatch_one_tap (+90d) / device (+30d) via the muse.ai native One-Tap protocol."""
         import requests
-        with request_proxy_context(proxy) as proxy_options:
-            cur_cookies = dict(cookies or {})
-            cur_exp = dict(expires or {})
-            headers = {
-                "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36",
-                "Origin": "https://muse.ai",
-                "Referer": "https://muse.ai/thread/new",
-                "Sec-Fetch-Site": "same-origin",
-                "Sec-Fetch-Mode": "cors",
-                "Sec-Fetch-Dest": "empty",
-                "Cookie": "; ".join(f"{k}={v}" for k, v in cur_cookies.items() if v),
-            }
+        from store import EPHEMERAL_AUTH_COOKIES, ONE_TAP_COOKIE, clean_auth_cookies
+
+        base_cookies, base_exp = clean_auth_cookies(cookies, expires)
+        if not base_cookies.get(ONE_TAP_COOKIE):
+            raise MuseAuthError("Account is missing the __Host-hatch_one_tap passwordless credential; automatic passwordless renewal is not possible")
+
+        # Build a logged-out handshake jar (strip the old hatch_sess / hatch_vml, keep __Host-hatch_one_tap / device / datr)
+        flow_jar = {k: v for k, v in base_cookies.items() if k not in ("hatch_sess", "hatch_vml")}
+        flow_exp = {k: v for k, v in base_exp.items() if k in flow_jar}
+
+        base_headers = {
+            "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36",
+            "Accept": "*/*",
+            "Content-Type": "application/json",
+            "Origin": "https://muse.ai",
+            "Referer": "https://muse.ai/login",
+            "Sec-Fetch-Site": "same-origin",
+            "Sec-Fetch-Mode": "cors",
+            "Sec-Fetch-Dest": "empty",
+        }
+
+        def _post_native(endpoint: str, payload: dict, csrf_token: str | None = None, timeout: int = 15):
+            hdrs = dict(base_headers)
+            if csrf_token:
+                hdrs["X-Hatch-CSRF-Token"] = csrf_token
+            hdrs["Cookie"] = "; ".join(f"{k}={v}" for k, v in flow_jar.items() if v)
             try:
-                r = requests.get("https://muse.ai/api/session", headers=headers,
-                                 timeout=12, allow_redirects=False, **proxy_options)
+                resp = requests.post(
+                    f"https://muse.ai/api/auth/native/{endpoint}",
+                    headers=hdrs,
+                    data=json.dumps(payload),
+                    timeout=timeout,
+                    allow_redirects=False,
+                    **proxy_options,
+                )
             except requests.RequestException as exc:
-                # Do not echo the request: the exception may contain a proxy URL with credentials.
                 if proxy:
                     raise MuseProxyError(
-                        f"Account proxy request failed ({type(exc).__name__}); check the proxy connection or credentials; did not fall back to a direct connection") from None
+                        f"Account proxy request to One-Tap /{endpoint} failed ({type(exc).__name__}); did not fall back to a direct connection") from None
                 raise MuseGenerationError(
-                    f"/api/session network request failed ({type(exc).__name__}); check the server network/proxy and retry") from None
+                    f"One-Tap /{endpoint} network request failed ({type(exc).__name__})") from None
+            if proxy and resp.status_code == 407:
+                raise MuseProxyError("Account proxy authentication failed (HTTP 407); One-Tap passwordless renewal aborted")
+            MuseEngine._harvest_response_cookies(resp, flow_jar, flow_exp)
+            return resp
+
+        r_restart = _post_native("restart", {})
+        if r_restart.status_code not in (200, 201):
+            raise MuseGenerationError(f"One-Tap /restart returned HTTP {r_restart.status_code}")
+        try:
+            j_restart = r_restart.json()
+        except ValueError:
+            raise MuseGenerationError("One-Tap /restart returned non-JSON") from None
+        csrf = j_restart.get("csrf_token") if isinstance(j_restart, dict) else None
+        if not isinstance(csrf, str) or not csrf:
+            raise MuseGenerationError("One-Tap /restart returned no valid csrf_token")
+
+        saved_accounts = j_restart.get("saved_accounts") if isinstance(j_restart, dict) else None
+        if not isinstance(saved_accounts, list) or not saved_accounts:
+            r_saved = _post_native("saved-accounts", {}, csrf_token=csrf)
+            if r_saved.status_code != 200:
+                raise MuseGenerationError(f"One-Tap /saved-accounts returned HTTP {r_saved.status_code}")
+            try:
+                j_saved = r_saved.json()
+            except ValueError:
+                raise MuseGenerationError("One-Tap /saved-accounts returned non-JSON") from None
+            saved_accounts = j_saved.get("saved_accounts") if isinstance(j_saved, dict) else None
+
+        candidate = next(
+            (item for item in (saved_accounts or [])
+             if isinstance(item, dict)
+             and isinstance(item.get("saved_account_id"), str)
+             and item["saved_account_id"]
+             and item.get("one_tap_available", True) is not False),
+            None,
+        )
+        if not candidate:
+            raise MuseAuthError("One-Tap passwordless card is unavailable or expired; please log in again on the official site")
+
+        r_login = _post_native(
+            "one-tap-login",
+            {"saved_account_id": candidate["saved_account_id"], "security_key_related_origins": False},
+            csrf_token=csrf,
+            timeout=20,
+        )
+        if r_login.status_code not in (200, 201, 302, 303):
+            raise MuseAuthError(f"One-Tap passwordless renewal refused (HTTP {r_login.status_code})")
+        if r_login.status_code in (200, 201):
+            try:
+                j_login = r_login.json()
+            except ValueError:
+                j_login = {}
+            if isinstance(j_login, dict):
+                if j_login.get("one_tap") == "unavailable":
+                    raise MuseAuthError(f"One-Tap passwordless renewal unavailable ({j_login.get('reason') or 'unavailable'})")
+                if j_login.get("registration_state") == "two_factor_required":
+                    raise MuseAuthError("One-Tap passwordless renewal needs two-factor verification (2FA)")
+                if j_login.get("reactivation_required") is True:
+                    raise MuseAuthError("Account needs reactivation confirmation on the official site (reactivation_required)")
+
+        if not flow_jar.get("hatch_sess"):
+            raise MuseAuthError("One-Tap passwordless renewal issued no new hatch_sess")
+
+        merged_cookies = {
+            **{k: v for k, v in base_cookies.items() if k not in EPHEMERAL_AUTH_COOKIES},
+            **{k: v for k, v in flow_jar.items() if v and k not in EPHEMERAL_AUTH_COOKIES},
+        }
+        merged_exp = {
+            **{k: v for k, v in base_exp.items() if k not in EPHEMERAL_AUTH_COOKIES},
+            **{k: v for k, v in flow_exp.items() if k not in EPHEMERAL_AUTH_COOKIES},
+        }
+        merged_cookies, merged_exp = clean_auth_cookies(merged_cookies, merged_exp)
+        return {
+            "ok": True,
+            "one_tap_renewed": True,
+            "cookies": merged_cookies,
+            "cookies_exp": merged_exp,
+            "display_label": candidate.get("display_label"),
+        }
+
+    @staticmethod
+    def renew_one_tap_http(cookies: dict, expires: dict | None = None,
+                           proxy: dict | None = None) -> dict:
+        """Standalone One-Tap silent passwordless renewal (strictly inside the account's own proxy context)."""
+        with request_proxy_context(proxy) as proxy_options:
+            return MuseEngine._renew_one_tap_with_proxy(cookies, expires, proxy, proxy_options)
+
+    @staticmethod
+    def renew_session_http(cookies: dict, expires: dict | None = None,
+                           wake_vm: bool = True, proxy: dict | None = None,
+                           allow_one_tap: bool = True) -> dict:
+        """Dual-layer silent keepalive renewal:
+        1. When hatch_sess (<15d) / device (<15d) / one_tap (<30d) enters the renewal window,
+           or /api/session returns 401, the native One-Tap passwordless protocol renews
+           hatch_sess (+30d) and __Host-hatch_one_tap (+90d) automatically;
+        2. muse.ai/api/session renews hatch_vml (+48h), and /api/hatch/vm/wake wakes the workspace VM as needed."""
+        import requests
+        from store import EPHEMERAL_AUTH_COOKIES, ONE_TAP_COOKIE, clean_auth_cookies
+
+        with request_proxy_context(proxy) as proxy_options:
+            cur_cookies, cur_exp = clean_auth_cookies(cookies, expires)
+            one_tap_renewed = False
+            one_tap_pruned = False
+            one_tap_attempted = False
+
+            if allow_one_tap and MuseEngine.needs_one_tap_renewal(cur_cookies, cur_exp):
+                one_tap_attempted = True
+                try:
+                    ot_res = MuseEngine._renew_one_tap_with_proxy(
+                        cur_cookies, cur_exp, proxy, proxy_options)
+                    cur_cookies = ot_res["cookies"]
+                    cur_exp = ot_res["cookies_exp"]
+                    one_tap_renewed = True
+                    log.info("[One-Tap passwordless renewal] Auto-renewed 30-day hatch_sess and 90-day one_tap (%s)",
+                             ot_res.get("display_label") or "ok")
+                except MuseProxyError:
+                    raise
+                except MuseAuthError as ot_auth_exc:
+                    # Upstream already judged the passwordless credential dead (e.g. invalidNonce / 2FA / no usable card):
+                    # prune the dead token so it is not re-tried every 15 minutes.
+                    cur_cookies.pop(ONE_TAP_COOKIE, None)
+                    cur_exp.pop(ONE_TAP_COOKIE, None)
+                    one_tap_pruned = True
+                    if not cur_cookies.get("hatch_sess"):
+                        raise
+                    log.warning("[One-Tap pre-renewal] Passwordless token is dead and was pruned automatically; continuing with the existing hatch_sess: %s", ot_auth_exc)
+                except Exception as ot_exc:
+                    if not cur_cookies.get("hatch_sess"):
+                        raise
+                    log.warning("[One-Tap pre-renewal] Passwordless refresh did not succeed; continuing with the existing hatch_sess: %s", ot_exc)
+
+            def _fetch_session():
+                hdrs = {
+                    "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36",
+                    "Origin": "https://muse.ai",
+                    "Referer": "https://muse.ai/thread/new",
+                    "Sec-Fetch-Site": "same-origin",
+                    "Sec-Fetch-Mode": "cors",
+                    "Sec-Fetch-Dest": "empty",
+                    "Cookie": "; ".join(f"{k}={v}" for k, v in cur_cookies.items()
+                                        if v and k not in EPHEMERAL_AUTH_COOKIES),
+                }
+                try:
+                    return hdrs, requests.get("https://muse.ai/api/session", headers=hdrs,
+                                              timeout=12, allow_redirects=False, **proxy_options)
+                except requests.RequestException as exc:
+                    # Do not echo the request: the exception may contain a proxy URL with credentials.
+                    if proxy:
+                        raise MuseProxyError(
+                            f"Account proxy request failed ({type(exc).__name__}); check the proxy connection or credentials; did not fall back to a direct connection") from None
+                    raise MuseGenerationError(
+                        f"/api/session network request failed ({type(exc).__name__}); check the server network/proxy and retry") from None
+
+            headers, r = _fetch_session()
             if proxy and r.status_code == 407:
                 raise MuseProxyError("Account proxy authentication failed (HTTP 407); check the proxy username and password")
+
+            # Self-healing: when hatch_sess has fully expired (30 days) and /api/session returns 401,
+            # silently re-login once via One-Tap if __Host-hatch_one_tap is held.
+            if r.status_code == 401 and allow_one_tap and not one_tap_attempted and cur_cookies.get(ONE_TAP_COOKIE):
+                one_tap_attempted = True
+                try:
+                    ot_res = MuseEngine._renew_one_tap_with_proxy(
+                        cur_cookies, cur_exp, proxy, proxy_options)
+                    cur_cookies = ot_res["cookies"]
+                    cur_exp = ot_res["cookies_exp"]
+                    one_tap_renewed = True
+                    log.info("[One-Tap 401 self-healing] hatch_sess expired; passwordless auto re-login succeeded (%s)",
+                             ot_res.get("display_label") or "ok")
+                    headers, r = _fetch_session()
+                    if proxy and r.status_code == 407:
+                        raise MuseProxyError("Account proxy authentication failed (HTTP 407); check the proxy username and password")
+                except MuseProxyError:
+                    raise
+                except Exception as ot_exc:
+                    log.warning("[One-Tap 401 self-healing] Passwordless re-login did not succeed: %s", ot_exc)
+
             if r.status_code == 401:
                 raise MuseAuthError("Session authentication failed (/api/session HTTP 401); confirm you are logged in on the official site, then re-import cookies")
             if r.status_code != 200:
                 hint = ("Access denied; check the server egress/region/access restrictions; this alone does not prove the cookies are invalid"
                         if r.status_code == 403 else "Upstream request did not succeed; retry later and check the server network")
-                raise MuseGenerationError(f"/api/session HTTP {r.status_code}：{hint}")
+                raise MuseGenerationError(f"/api/session HTTP {r.status_code}: {hint}")
             try:
                 sj = r.json()
             except ValueError:
@@ -620,14 +884,9 @@ class MuseEngine:
                 raise MuseGenerationError("/api/session HTTP 200 returned no assigned session; check the account/workspace status on the official site")
             # A genuine session answer may rotate credentials even when no workspace is
             # assigned. Harvest Set-Cookie before evaluating the workspace status.
-            rotated = False
-            for c in r.cookies:
-                if c.value:
-                    if cur_cookies.get(c.name) != c.value:
-                        rotated = True
-                    cur_cookies[c.name] = c.value
-                if c.expires:
-                    cur_exp[c.name] = int(float(c.expires))
+            rotated = MuseEngine._harvest_response_cookies(
+                r, cur_cookies, cur_exp, ignore_deletions=True) or one_tap_renewed or one_tap_pruned
+            cur_cookies, cur_exp = clean_auth_cookies(cur_cookies, cur_exp)
             if sj.get("status") != "assigned":
                 status = sj.get("status")
                 raise MuseSessionUnavailable(
@@ -649,11 +908,8 @@ class MuseEngine:
                     if proxy and rw.status_code == 407:
                         raise MuseProxyError("Account proxy authentication failed (HTTP 407); VM wake not completed")
                     wake_requested = rw.status_code == 200
-                    for c in rw.cookies:
-                        if c.value:
-                            cur_cookies[c.name] = c.value
-                        if c.expires:
-                            cur_exp[c.name] = int(float(c.expires))
+                    MuseEngine._harvest_response_cookies(
+                        rw, cur_cookies, cur_exp, ignore_deletions=True)
                     headers["Cookie"] = "; ".join(f"{k}={v}" for k, v in cur_cookies.items() if v)
                     if wake_requested:
                         # HTTP 200 acknowledges the request; only session state confirms the VM woke.
@@ -661,11 +917,8 @@ class MuseEngine:
                                               timeout=12, allow_redirects=False, **proxy_options)
                         if proxy and verify.status_code == 407:
                             raise MuseProxyError("Account proxy authentication failed (HTTP 407); VM status check not completed")
-                        for c in verify.cookies:
-                            if c.value:
-                                cur_cookies[c.name] = c.value
-                            if c.expires:
-                                cur_exp[c.name] = int(float(c.expires))
+                        MuseEngine._harvest_response_cookies(
+                            verify, cur_cookies, cur_exp, ignore_deletions=True)
                         if verify.status_code == 200:
                             verified_session = verify.json()
                             if isinstance(verified_session, dict) and verified_session.get("status") == "assigned":
@@ -679,6 +932,7 @@ class MuseEngine:
                             f"Failed to wake or confirm the VM via the account proxy ({type(exc).__name__}); did not fall back to a direct connection") from None
                 except Exception:
                     pass
+            cur_cookies, cur_exp = clean_auth_cookies(cur_cookies, cur_exp)
             return {
                 "ok": sj.get("status") == "assigned",
                 "status": sj.get("status"),
@@ -686,25 +940,50 @@ class MuseEngine:
                 "vm_state": vm_state,
                 "wake_ok": wake_ok,
                 "wake_requested": wake_requested,
+                "one_tap_renewed": one_tap_renewed,
                 "cookies": cur_cookies,
                 "cookies_exp": cur_exp,
             }
 
     def _apply_cookies(self, page: CDP, cookies: dict, expires: dict | None = None):
-        """Inject cookies. Fully clear the old account's cookies to guarantee isolation, and never pass a past expires value, which would make Chromium drop hatch_vml."""
+        """Inject cookies. Fully clear the old account's cookies to guarantee isolation;
+        __Host- prefixed cookies are injected as host-level credentials per RFC; an unknown
+        expires is never faked as +7 days."""
+        from store import EPHEMERAL_AUTH_COOKIES
         try:
             page.send("Network.clearBrowserCookies")
         except Exception:
             pass
         now = time.time()
         for name, value in cookies.items():
-            if not value:
+            if not value or name in EPHEMERAL_AUTH_COOKIES:
                 continue
             exp = (expires or {}).get(name)
-            try:
-                exp_val = float(exp) if exp and float(exp) > now + 3600 else (now + 7 * 86400)
-            except (TypeError, ValueError):
-                exp_val = now + 7 * 86400
+            exp_val = None
+            if exp:
+                try:
+                    raw_exp = float(exp)
+                    if raw_exp > 0:
+                        exp_val = raw_exp if raw_exp > now + 300 else (now + 300)
+                except (TypeError, ValueError):
+                    exp_val = None
+            if name.startswith("__Host-"):
+                params = {
+                    "name": name,
+                    "value": value,
+                    "url": "https://muse.ai/",
+                    "path": "/",
+                    "secure": True,
+                    "httpOnly": True,
+                    "sameSite": "Strict",
+                }
+                if exp_val is not None:
+                    params["expires"] = exp_val
+                try:
+                    page.send("Network.setCookie", params)
+                except Exception:  # noqa: BLE001
+                    pass
+                continue
             for dom in (".muse.ai", "muse.ai"):
                 params = {
                     "name": name,
@@ -712,8 +991,9 @@ class MuseEngine:
                     "domain": dom,
                     "path": "/",
                     "secure": True,
-                    "expires": exp_val,
                 }
+                if exp_val is not None:
+                    params["expires"] = exp_val
                 try:
                     page.send("Network.setCookie", params)
                 except Exception:  # noqa: BLE001
@@ -873,7 +1153,33 @@ class MuseEngine:
         self._ensure_local().proxy_config = proxy
         self._apply_cookies(page, cookies, expires)
         page.send("Page.navigate", {"url": "https://muse.ai/thread/new"})
-        if self._wait_ws_ready(page, timeout=self.cfg.login_wait):
+        _raw_lw = getattr(self.cfg, "login_wait", None)
+        login_wait = 60.0 if _raw_lw is None else float(_raw_lw)
+        if login_wait > 20.0:
+            first_wait = min(45.0, login_wait * 0.5)
+            if self._wait_ws_ready(page, timeout=first_wait):
+                self.current_acc_id = account_id
+                return page
+            try:
+                early_body = (page.js("document.body ? document.body.innerText.slice(0,1200) : ''") or "").lower()
+            except Exception:
+                early_body = ""
+            fast_fail = (
+                (proxy and re.search(r"err_(?:proxy|tunnel)|proxy authentication", early_body, re.I))
+                or re.search(r"log in|sign in|create an account|use another account", early_body)
+            )
+            if not fast_fail:
+                rest_wait = max(15.0, login_wait - first_wait)
+                log.warning("muse.ai first navigation was not ready after %.0fs; re-sending Page.navigate (%.0fs budget left)...",
+                            first_wait, rest_wait)
+                try:
+                    page.send("Page.navigate", {"url": "https://muse.ai/thread/new"})
+                except Exception:
+                    pass
+                if self._wait_ws_ready(page, timeout=rest_wait):
+                    self.current_acc_id = account_id
+                    return page
+        elif self._wait_ws_ready(page, timeout=login_wait):
             self.current_acc_id = account_id
             return page
         try:
@@ -1816,11 +2122,11 @@ class MuseEngine:
                 last, stable = cur, 0
             else:
                 stable += 1
-                # The Stop button disappearing means frontend generation has fully ended; exit normally after 3 consecutive polls (~0.18s) with no new text
-                if not has_stop and stable >= 3:
+                # The Stop button disappearing means frontend generation has ended; allow 10 consecutive polls (~0.6s) of debounce before exiting normally, so a multi-bubble switch is not mistaken for the end (#85)
+                if not has_stop and stable >= 10:
                     return
-                # While the Stop button is still there, never truncate early (model thinking, code blocks, or network jitter); allow waiting until stable >= 80 (~5s) to avoid hanging
-                if has_stop and stable >= 80:
+                # While the Stop button is still there the assistant may be in background retrieval / multi-stage thinking; allow waiting until stable >= 1500 (~90s; the overall deadline still bounds it) (#85)
+                if has_stop and stable >= 1500:
                     return
 
         raise MuseGenerationError("Timed out waiting for the assistant's reply")

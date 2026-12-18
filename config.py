@@ -36,6 +36,13 @@ def _env(key: str, default: str) -> str:
     return os.environ.get(key, default)
 
 
+def _int_env(key: str, default: int, lo: int, hi: int) -> int:
+    try:
+        return max(lo, min(hi, int(os.environ.get(key, str(default)).strip())))
+    except (TypeError, ValueError):
+        return default
+
+
 def _detect_chromium() -> str:
     """Prefer MUSE2API_CHROMIUM; if unset or the path does not exist, auto-detect the system's installed Chromium/Chrome."""
     configured = os.environ.get("MUSE2API_CHROMIUM", "").strip()
@@ -131,6 +138,13 @@ class Config:
     # keeping the session alive, but they still will not take part in normal image/video generation or chat rotation.
     keepalive_disabled_accounts: bool = field(
         default_factory=lambda: _env("MUSE2API_KEEPALIVE_DISABLED_ACCOUNTS", "0").strip() != "0")
+
+    # Time-to-live (seconds) for temporary files under data/downloads (default: 2 hours; minimum: 600s)
+    download_temp_ttl: int = field(
+        default_factory=lambda: _int_env("MUSE2API_DOWNLOAD_TEMP_TTL", 7200, 600, 86400))
+    # Media retention window (days) for data/media (0 = keep forever)
+    media_retention_days: int = field(
+        default_factory=lambda: _int_env("MUSE2API_MEDIA_RETENTION_DAYS", 0, 0, 365))
 
     @property
     def data_dir(self) -> str:
