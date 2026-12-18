@@ -367,6 +367,13 @@ MODELS = [
      "description": "Muse Image — text-to-image / image editing (free web quota)"},
     {"id": "muse-video", "object": "model", "owned_by": "muse",
      "description": "Muse Video — text-to-video / image-to-video (free web quota)"},
+    # New-generation models released by Meta 2026-12-16 (official API names). The web
+    # page routes by agent automatically; these names use the same web channel as
+    # muse-image / muse-video, so clients configured with the official names work directly.
+    {"id": "muse-image-2.0", "object": "model", "owned_by": "muse",
+     "description": "Muse Image 2 — text-to-image / multi-image reference editing, better text rendering (auto-routed on the web, same as muse-image)"},
+    {"id": "muse-video-2.0", "object": "model", "owned_by": "muse",
+     "description": "Muse Video 2 — 4-30 seconds, 6 aspect ratios, native audio-video sync, video editing / continuation (auto-routed on the web, same as muse-video)"},
 ]
 
 # Downstream clients (Codex / Cline / various clients) usually pass model names from OpenAI or Anthropic,
@@ -395,8 +402,10 @@ MODEL_ALIASES = {
     # ---- Image generation → muse-image ----
     "muse-img": "muse-image", "dall-e": "muse-image", "dall-e-3": "muse-image",
     "gpt-image-1": "muse-image", "flux": "muse-image", "midjourney": "muse-image",
+    "muse-image-2": "muse-image", "muse-image-2.0": "muse-image", "muse-image2": "muse-image",
     # ---- Video generation → muse-video ----
     "muse-vid": "muse-video", "muse-videos": "muse-video",
+    "muse-video-2": "muse-video", "muse-video-2.0": "muse-video", "muse-video2": "muse-video",
     "sora": "muse-video", "sora-2": "muse-video", "veo": "muse-video",
     "veo-3": "muse-video", "kling": "muse-video", "runway": "muse-video",
 }
@@ -986,6 +995,8 @@ class VideoRequest(BaseModel):
     prompt: str
     model: str = "muse-video"
     duration: int | None = None
+    # edit: modify the reference video as requested (do not continue it); extend: continue from the end of the reference video; unset lets the description decide
+    video_mode: str | None = None
     size: str | None = None
     aspect_ratio: str | None = None
     resolution: str | None = None
@@ -1188,7 +1199,8 @@ def _describe_kinds(kinds: list[str]) -> str:
 # Workbench prompts refer to items as [ImageN] / [VideoN] / [AudioN], numbered per kind in upload order.
 # muse does not recognize these markers, so the "marker -> which attachment" mapping is written into the prompt.
 _KIND_TOKENS = {"image": "Image", "video": "Video", "audio": "Audio", "document": "Document"}
-_REFERENCE_TOKEN = re.compile(r"\[(?:Image|Video|Audio|Document)\d+\]")
+# Muse Video 2 / Image 2 official style: @Image1 / @Video1 / @Audio1 (numbered by type, in upload order)
+_REFERENCE_TOKEN = re.compile(r"\[(?:Image|Video|Audio|Document)\d+\]|@(?:Image|Video|Audio)\d+")
 
 
 def _reference_legend(kinds: list[str]) -> str:
@@ -1196,7 +1208,9 @@ def _reference_legend(kinds: list[str]) -> str:
     parts = []
     for index, kind in enumerate(kinds, 1):
         seen[kind] += 1
-        parts.append(f"[{_KIND_TOKENS[kind]}{seen[kind]}] is attachment #{index} ({_KIND_LABELS[kind][1]})")
+        tag = _KIND_TOKENS[kind] if kind in ("image", "video", "audio") else None
+        label = f"[{_KIND_TOKENS[kind]}{seen[kind]}]" + (f" / @{tag}{seen[kind]}" if tag else "")
+        parts.append(f"{label} is attachment #{index} ({_KIND_LABELS[kind][1]})")
     return "Attachment key: " + ", ".join(parts)
 
 def build_image_prompt(r: ImageRequest, kinds: list[str] | None = None) -> str:
@@ -1473,11 +1487,76 @@ def parse_tool_calls(text: str) -> tuple[list[dict] | None, str]:
     return None, text
 
 
+# Muse Video 2: single clips of 4-30 seconds, 6 aspect ratios (official 2026-12-16)
+VIDEO_MIN_SECONDS, VIDEO_MAX_SECONDS = 4, 30
+VIDEO_RATIOS = {"21:9": 21 / 9, "16:9": 16 / 9, "4:3": 4 / 3, "1:1": 1.0, "3:4": 3 / 4, "9:16": 9 / 16}
+_RATIO_WORDS = {
+    "9:16": ("9:16", "9/16", "portrait", "vertical"),
+    "16:9": ("16:9", "16/9", "landscape", "horizontal"),
+    "21:9": ("21:9", "21/9", "ultrawide", "ultra-wide", "cinema"),
+    "1:1": ("1:1", "1/1", "square"),
+    "4:3": ("4:3", "4/3"),
+    "3:4": ("3:4", "3/4"),
+}
+# 9:16 / 16:9 wording follows the long-verified earlier version; the other 4 are new in v1.6.17
+VIDEO_RATIO_TEXT = {
+    "21:9": "21:9 ultra-wide cinematic landscape video, aspect ratio about 2.33:1; never generate a vertical video",
+    "4:3": "4:3 landscape video, slightly wider than tall; never generate a vertical video or a 16:9 widescreen",
+    "1:1": "1:1 square video, width exactly equal to height; never generate a horizontal or vertical video",
+    "3:4": "3:4 portrait video, slightly taller than wide; never generate a horizontal video or a 9:16 full-screen vertical",
+}
+
+
+def video_ratio(aspect_ratio: str | None, size: str | None) -> str | None:
+    """Map aspect_ratio / size to one of the 6 Muse Video 2 ratios; WxH pixel sizes map to the nearest ratio; unrecognized returns None."""
+    for text in ((aspect_ratio or "").strip().lower(), (size or "").strip().lower()):
+        if not text:
+            continue
+        for ratio in ("21:9", "16:9", "9:16", "4:3", "3:4", "1:1"):
+            if any(word in text for word in _RATIO_WORDS[ratio]):
+                return ratio
+        m = re.match(r"^(\d+(?:\.\d+)?)\s*[x\u00d7*:/]\s*(\d+(?:\.\d+)?)$", text)
+        if m and float(m.group(2)) > 0:
+            value = float(m.group(1)) / float(m.group(2))
+            return min(VIDEO_RATIOS, key=lambda k: abs(VIDEO_RATIOS[k] - value))
+    return None
+
+
+def video_seconds(duration: int | None) -> int:
+    """Clamp the duration to Muse Video 2's 4-30 seconds (default 6 when unset)."""
+    try:
+        value = int(duration) if duration else 6
+    except (TypeError, ValueError):
+        value = 6
+    return max(VIDEO_MIN_SECONDS, min(VIDEO_MAX_SECONDS, value))
+
+
+def video_mode_instruction(mode: str | None, kinds: list[str]) -> str:
+    """When a reference video is present, say what it is for. The official guidance: an edit must say Edit @Video1, do not continue it, or it is often treated as a continuation."""
+    if "video" not in kinds:
+        return ""
+    m = (mode or "").strip().lower()
+    if m in ("edit", "restyle"):
+        return ("This is a video edit task: edit @Video1 ([Video1]) directly, do not continue it (Edit @Video1, do not continue it); "
+                "modify it per the requirements below, with scene, action, camera movement and pacing following @Video1")
+    if m in ("extend", "continue"):
+        return ("This is a video continuation task: continue seamlessly from the last frame of @Video1 ([Video1]) (Continue seamlessly from the end of @Video1), "
+                "keeping the people, clothing, scene, lighting and sound consistent, and do not repeat content already in @Video1")
+    return ""
+
+
+def videos_first(refs: list[str], kinds: list[str]) -> tuple[list[str], list[str]]:
+    """In edit mode the reference video goes first: muse.ai treats the first attachment as the base / opening frame."""
+    order = sorted(range(len(refs)), key=lambda i: 0 if kinds[i] == "video" else 1)
+    return [refs[i] for i in order], [kinds[i] for i in order]
+
+
 def build_video_prompt(r: VideoRequest, kinds: list[str] | None = None) -> str:
     user_prompt = r.prompt.strip()
     ar = (r.aspect_ratio or "").strip().lower()
     sz = (r.size or "").strip().lower()
-    dur = r.duration or 6
+    dur = video_seconds(r.duration)
+    ratio = video_ratio(r.aspect_ratio, r.size)
     refs = _video_references(r)
     has_ref = bool(refs)
     kinds = kinds or ["image"] * len(refs)
@@ -1500,16 +1579,25 @@ def build_video_prompt(r: VideoRequest, kinds: list[str] | None = None) -> str:
             "Use the reference image attachment I uploaded with this request as the first-frame reference image (never use historical images or any other images,"
             "the opening frame must strictly be this image I have just uploaded and attached here)")
 
+    mode_note = video_mode_instruction(r.video_mode, kinds)
+    if mode_note:
+        reference_instruction = f"{reference_instruction}; {mode_note}"
     gen_word = "image-to-video" if all(k == "image" for k in kinds) else "video"
-    is_vertical = any(k in ar or k in sz for k in ("9:16", "9/16", "portrait", "vertical", "720x1280", "1080x1920"))
+    is_vertical = ratio == "9:16"
 
     parts = []
-    if is_vertical:
+    if ratio in VIDEO_RATIO_TEXT:
+        en = VIDEO_RATIO_TEXT[ratio]
+        if has_ref:
+            parts.append(f"{reference_instruction}: generate a strictly {en} {gen_word} (duration strictly {dur} seconds): {user_prompt}")
+        else:
+            parts.append(f"Brand-new text-to-video creation (purely text-based, never reference any historical images or context): generate a strictly {en} video (duration strictly {dur} seconds): {user_prompt}")
+    elif is_vertical:
         if has_ref:
             parts.append(f"{reference_instruction}: generate a strictly 9:16 vertical full-screen phone{gen_word} (9:16 vertical portrait video, 720x1280, taller than wide, full-screen phone vertical image; never generate a horizontal image or black bars; duration strictly {dur} seconds): {user_prompt}")
         else:
             parts.append(f"Brand-new text-to-video creation (purely text-based, never reference any historical images or context): generate a strictly 9:16 vertical full-screen phone video (9:16 vertical portrait video, 720x1280, taller than wide, full-screen phone vertical image; never generate a horizontal image or side black bars; keep a vertical composition; duration strictly {dur} seconds): {user_prompt}")
-    elif any(k in ar or k in sz for k in ("16:9", "16/9", "landscape", "horizontal", "1280x720", "1920x1080")):
+    elif ratio == "16:9":
         if has_ref:
             parts.append(f"{reference_instruction}: generate a 16:9 widescreen landscape{gen_word} (16:9 widescreen landscape video; duration strictly {dur} seconds): {user_prompt}")
         else:
@@ -1520,11 +1608,6 @@ def build_video_prompt(r: VideoRequest, kinds: list[str] | None = None) -> str:
         else:
             parts.append(f"Brand-new text-to-video creation (purely text-based, never reference any historical images or context): generate a video (duration strictly {dur} seconds): {user_prompt}")
 
-    # Since Dec 2026 the Muse assistant asks first ("switch to the built-in channel?")
-    # when a session has no MuseGate video connection, and stalls forever unanswered.
-    # Authorize the built-in channel up front (the engine still auto-clicks the option as a fallback).
-    parts.append("Channel requirement: use Muse's built-in channel to generate and deliver the finished video file per the brief above; "
-                 "no need to ask me again about the channel or the MuseGate connection, and do not just keep a to-generate list")
     # Since Dec 2026 the Muse assistant asks first ("switch to the built-in channel?")
     # when a session has no MuseGate video connection, and stalls forever unanswered.
     # Authorize the built-in channel up front (the engine still auto-clicks the option as a fallback).
@@ -2205,8 +2288,11 @@ async def images_edits(request: Request, _=Depends(auth)):
 async def create_video(req: VideoRequest, _=Depends(auth)):
     ref_images = await asyncio.to_thread(
         _prepare_reference_images, _video_references(req))
+    kinds = _reference_kinds(ref_images)
+    if (req.video_mode or "").strip().lower() in ("edit", "restyle"):
+        ref_images, kinds = videos_first(ref_images, kinds)
 
-    prompt = build_video_prompt(req, _reference_kinds(ref_images))
+    prompt = build_video_prompt(req, kinds)
     timeout = req.timeout or CFG.video_timeout
     task = store.create_task("video", req.prompt)
     store.update_task(task["id"], api_prompt=prompt, queue_elapsed=0.0)

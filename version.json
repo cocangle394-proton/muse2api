@@ -1,14 +1,17 @@
 {
-  "version": "1.6.16",
-  "updated_at": "2026-12-16",
+  "version": "1.6.17",
+  "updated_at": "2026-12-17",
   "repo": "https://github.com/czg86389-hub/muse2api",
   "highlights": [
-    "1.6.16: rolling 24h video quota tracking, smart auto-cooldown and intra-task account failover (#89), plus admin API key verification and managed-deployment commit-drift notice fixes (#87/#88). Quota replies fast-fail in ~5-10s; only the exhausted account's video channel cools (30 minutes to 6 hours, escalating); video scheduling prefers the account with the fewest 24h completions; the admin page shows cooldown countdowns, 24h video counts and a manual clear-cooldown button.",
+    "1.6.17: Muse Video 2 / Muse Image 2 support (Meta 2026-12-16). Video clips of 4-30 seconds (clamped), all six aspect ratios (21:9 / 16:9 / 4:3 / 1:1 / 3:4 / 9:16) reach the prompt, official model ids muse-video-2.0 / muse-image-2.0 (aliases muse-video-2 / muse-image-2) on /v1/models, @Image1 / @Video1 / @Audio1 reference tags, and video_mode edit/extend for /v1/videos.",
+    "1.6.15-1.6.16 in this release line: native One-Tap 30d/90d silent session renewal (proactive + reactive on 401), chat vision (image_url / input_image), lazy video viewer extraction with built-in channel auto-pick, rolling 24h video quota tracking with smart auto-cooldown and intra-task failover, admin API key verification and managed-deployment commit-drift notices.",
     "Update the service only; browser extension 1.0.3 and userscript 1.1.2 are unchanged (older installs must still manually reload 1.0.3 in every browser profile)."
   ],
   "highlights_en": [
-    "1.6.16: rolling 24h video quota tracking, smart auto-cooldown & intra-task account failover (#89) + admin auth & managed deployment notice fixes (#87/#88). Fast-fails on Muse rolling 24h video quota replies (~5-10s), places only the exhausted account's video channel on smart cooldown while seamlessly failing over within the same task, balances video jobs by lowest 24h video count, and adds cooldown badges & manual clear controls in the admin UI.",
-    "Admin UI fixes (#87/#88): isolates login badge state from public update checks, validates pasted API keys via /admin/status before overwriting, supports Enter-to-save and custom key formats, and suppresses false upgrade banners on same-version commit drift in managed container deployments.",
+    "1.6.17: support for Meta's Muse Video 2 / Muse Image 2 (released Dec 16). The Muse web app now runs the new models: single video clips of 4–30 s (20 s and 30 s verified, 720p / 24 fps with native audio). The gateway now accepts 4–30 s durations (out-of-range values are clamped) and lists the official model ids muse-video-2.0 / muse-image-2.0 (aliases muse-video-2 / muse-image-2), served by the same web channel as muse-video / muse-image.",
+    "All six Muse Video 2 aspect ratios (21:9 / 16:9 / 4:3 / 1:1 / 3:4 / 9:16) now reach the generation prompt; previously only 9:16 and 16:9 did, so 1:1 requests came back landscape. Pixel sizes such as 1280x720 map to the nearest ratio.",
+    "Official reference tags and video edit mode: prompts may use @Image1 / @Video1 / @Audio1 (legacy [Image1] / [Video1] still work; the attachment legend lists both). /v1/videos adds video_mode: edit changes the reference video without continuing it (the reference video is uploaded first, fixing face/outfit swaps that ignored the source video), extend continues from the end of the reference video.",
+    "Also in this release line: One-Tap 30d/90d silent passwordless renewal, chat vision, lazy video viewer extraction, rolling 24h video quota auto-cooldown with intra-task failover, and admin key-verification / managed-deployment fixes.",
     "Update the service only; browser extension 1.0.3 and userscript 1.1.2 are unchanged (older installs must still manually reload 1.0.3 in every browser profile)."
   ]
 }

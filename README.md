@@ -38,6 +38,15 @@ Upload one product photo and get talking-head sales videos, story-style ad short
 ---
 
 
+## v1.6.17 Upgrade Notes
+
+- **Muse Video 2 / Muse Image 2 support (Meta 2026-12-16)**: the Muse web app now runs the new-generation models. Single video clips are **4-30 seconds** (20s and 30s verified, 720p / 24fps, native audio-video sync); out-of-range durations are clamped to the boundary. `/v1/models` lists the official model ids `muse-video-2.0` / `muse-image-2.0` (plus `muse-video-2` / `muse-image-2` aliases), served by the same web channel as `muse-video` / `muse-image`.
+- **All six aspect ratios**: `21:9` / `16:9` / `4:3` / `1:1` / `3:4` / `9:16` now reach the generation prompt. Previously only `9:16` and `16:9` were recognised, so a `1:1` request came back landscape. Pixel sizes such as `1280x720` map to the nearest ratio.
+- **Official reference tags and video edit mode**: prompts can use `@Image1` / `@Video1` / `@Audio1` to refer to attachments (numbered by type, in upload order; the legacy `[Image1]` / `[Video1]` style still works and the attachment legend lists both). `/v1/videos` adds `video_mode`: `edit` modifies the reference video without continuing it (the reference video is uploaded first, fixing face/outfit swaps that ignored the source video); `extend` continues from the end of the reference video. Update the service only; the browser extension (1.0.3) and userscript (1.1.2) are unchanged.
+
+Muse Video 2 / Muse Image 2 support: 4-30 s video durations, official model ids `muse-video-2.0` / `muse-image-2.0`, all six aspect ratios (`21:9` ... `9:16`) passed to the prompt, `@Image1` / `@Video1` / `@Audio1` reference tags, and a new `video_mode` (`edit` / `extend`) for `/v1/videos`. Update the service only; extension (`1.0.3`) and userscript (`1.1.2`) are unchanged.
+
+
 ## v1.6.16 Upgrade Notes
 
 - **Rolling 24h video quota tracking, auto-cooldown and intra-task failover (#89)**: Muse rolling 24-hour video quota replies are detected and fail fast in ~5-10 seconds instead of stalling 600 seconds or clicking an auto-generate-after-recovery option. The exhausted account's video channel cools for 30 minutes to 6 hours (escalating, rolling-window aware); image and chat are unaffected. The same video task automatically switches to a fresh account and continues. Video scheduling prefers the healthy account with the fewest completed videos in the last 24 hours, and the admin page shows the cooldown countdown, the 24h video count and a manual "Clear cooldown" button.
@@ -125,7 +134,8 @@ Field-tested on a 2 vCPU / 2 GB VPS (v1.6.12, bare-metal systemd deployment).
   - Supports both `url` direct links and `b64_json` return formats, with built-in second-level fast detection of plain-text refusals to prevent queue deadlocks.
   - Image-to-image returns only media newly generated in this run: upload previews and history attachments are excluded, and downloads are bound to the selected result; if a reference-image upload or prompt send is not confirmed, it errors explicitly instead of silently returning the original image.
 - 🎬 **Text-to-Video / Image-to-Video (Videos)**
-  - Natively connects to Muse's top-tier video generation model, accepting duration requests of 5 / 6 / 8 / 10 seconds (the actual finished video length follows Muse's upstream output) and `9:16` portrait / `16:9` landscape video generation.
+  - Natively connects to Muse Video 2 (Meta 2026-12-16): single clips of **4-30 seconds**, 720p / 24fps, native audio-video sync, with `21:9` / `16:9` / `4:3` / `1:1` / `3:4` / `9:16` aspect ratios; model name `muse-video` or the official `muse-video-2.0` both work.
+  - Supports video editing (`video_mode: "edit"`, modify the reference video without continuing it) and continuation (`video_mode: "extend"`); prompts can use the official `@Image1` / `@Video1` / `@Audio1` tags to refer to attachments.
   - Supports uploading a single first-frame reference image, or uploading multiple content and style reference images via the `images` array; in multi-image mode, the first image is used as the main starting frame.
   - Async task architecture (`/v1/videos` to create a task + `/v1/videos/{task_id}` status polling).
   - Built-in media service `/v1/media/{filename}`, automatically persisting generated MP4 / WebP assets.
@@ -416,11 +426,15 @@ curl -X POST "http://localhost:18610/v1/images/edits" \
     -H "Content-Type: application/json" \
     -d '{
       "prompt": "Golden maple leaves drift lightly in the breeze, sunlight filtering through the treetops",
-      "duration": 5,
-      "size": "16:9"
+      "duration": 20,
+      "aspect_ratio": "16:9"
     }'
   ```
   Returns the task ID: `{"id": "task_xyz789", "status": "queued"}`
+
+  - `duration`: 4-30 seconds (Muse Video 2 single-clip limit is 30 seconds; out-of-range values clamp to the boundary; around 10 seconds is the officially suggested sweet spot).
+  - `aspect_ratio` (or `size`): `21:9` / `16:9` / `4:3` / `1:1` / `3:4` / `9:16`; pixel sizes such as `1280x720` map to the nearest ratio.
+  - `model`: `muse-video` or `muse-video-2.0` (same web channel).
 
   Multi-image reference videos use an ordered `images` array in the same request; this supports multiple images as video references — uploading video files as references is not supported:
   ```bash
@@ -428,7 +442,7 @@ curl -X POST "http://localhost:18610/v1/images/edits" \
     -H "Authorization: Bearer m2a_your_secret_key" \
     -H "Content-Type: application/json" \
     -d '{
-      "prompt": "Let the subject of the first image move in the scene and color palette of the second image",
+      "prompt": "Let the subject of @Image1 move in the scene and color palette of @Image2",
       "images": [
         {"url": "https://example.com/start.png"},
         {"url": "https://example.com/style.png"}
@@ -473,6 +487,8 @@ Image generation, image editing, image tasks, and video endpoints can all includ
 - JSON fields: `images` (any material can be mixed in), `videos`, `audios`, `files`, uploaded in this order; each item can be a URL, Data URL, Base64, or an object such as `{"url": ...}` / `{"video_url": ...}` / `{"audio_url": ...}`.
 - The type is taken from the Data URL / response header / multipart-declared MIME; when the declaration is empty or `application/octet-stream`, it is identified from the file header.
 - Multipart for `/v1/images/edits` can repeatedly submit the `image`, `video`, `audio`, and `file` fields.
+- Prompts can use the official `@Image1` / `@Video1` / `@Audio1` tags (numbered by type, in upload order); the legacy `[Image1]` / `[Video1]` / `[Audio1]` tags work the same way.
+- `/v1/videos` `video_mode`: `edit` = modify the reference video as requested, do not continue it (the reference video is uploaded first); `extend` = continue from the end of the reference video; unset means the prompt decides.
 - For a video task, if the first asset is an image, it is used as the main starting frame; the finished product will never be one of the assets uploaded in this run (excluded by content hash).
 
 ```bash

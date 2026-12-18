@@ -92,22 +92,22 @@ with tempfile.TemporaryDirectory() as home:
     assert kinds == ["image", "video", "audio"]
     prompt = app.build_video_prompt(req, kinds)
     assert "1 image, 1 video, 1 audio" in prompt and "first image" not in prompt
-    assert "Attachment key: [Image1] is attachment #1 (image), [Video1] is attachment #2 (video), [Audio1] is attachment #3 (audio)" in prompt
+    assert "Attachment key: [Image1] / @Image1 is attachment #1 (image), [Video1] / @Video1 is attachment #2 (video), [Audio1] / @Audio1 is attachment #3 (audio)" in prompt
     tokens = app.build_video_prompt(app.VideoRequest(prompt="[Image2] walks into [Image1]", images=["a", "b"]), ["image", "image"])
-    assert "[Image2] is attachment #2 (image)" in tokens and "when unspecified, use the first image" in tokens
+    assert "[Image2] / @Image2 is attachment #2 (image)" in tokens and "when unspecified, use the first image" in tokens
     plain = app.build_video_prompt(app.VideoRequest(prompt="x", images=["a", "b"]), ["image", "image"])
     assert "Attachment map" not in plain and "using the first image as the main opening frame" in plain
     two_videos = app.build_video_prompt(app.VideoRequest(prompt="x", videos=["a", "b"]), ["video", "video"])
-    assert "[Video2] is attachment #2 (video)" in two_videos
+    assert "[Video2] / @Video2 is attachment #2 (video)" in two_videos
     assert "image-to-video" not in app.build_video_prompt(app.VideoRequest(prompt="x", videos=["v"], size="16:9"), ["video"])
     assert "image-to-video" in app.build_video_prompt(app.VideoRequest(prompt="x", image="i", size="16:9"))
     video_only = app.build_video_prompt(app.VideoRequest(prompt="x", videos=["v"]), ["video"])
     assert "1 video" in video_only and "first image" not in video_only
     image_prompt = app.build_image_prompt(app.ImageRequest(prompt="x", videos=["v"]), ["video"])
     assert "1 video" in image_prompt and "clean frame" not in image_prompt
-    assert "[Video1] is attachment #1 (video)" in image_prompt
+    assert "[Video1] / @Video1 is attachment #1 (video)" in image_prompt
     image_tokens = app.build_image_prompt(app.ImageRequest(prompt="[Image1] wears [Image2]'s clothes", images=["a", "b"]), ["image", "image"])
-    assert "Attachment key: [Image1] is attachment #1 (image), [Image2] is attachment #2 (image)" in image_tokens
+    assert "Attachment key: [Image1] / @Image1 is attachment #1 (image), [Image2] / @Image2 is attachment #2 (image)" in image_tokens
     legacy = app.build_video_prompt(app.VideoRequest(prompt="x", image="i"))
     assert "first-frame reference image" in legacy
     print("PASS: ordered media fields, count limit and media-aware prompts")
