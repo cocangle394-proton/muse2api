@@ -1,13 +1,14 @@
 {
-  "version": "1.6.14",
-  "updated_at": "2026-11-24",
+  "version": "1.6.16",
+  "updated_at": "2026-12-16",
   "repo": "https://github.com/czg86389-hub/muse2api",
   "highlights": [
-    "1.6.14: faster videos while muse.ai is overloaded. While muse.ai is overloaded, a failed video takes 6-7 minutes before it reports a 503, and retrying with another account is another full round. Now, whenever an overload reply has appeared in the last 20 minutes, new video tasks generate on 2 idle accounts at once; the first finished video wins and the other attempt is cancelled immediately (not recorded as an account fault, not retried).",
-    "When muse.ai is healthy, behavior is unchanged (single account); image tasks and tasks pinned to an account do not run in parallel. Cost: during an overload, each video uses 2 accounts' quota. Use MUSE2API_VIDEO_HEDGE=0 to turn it off and MUSE2API_VIDEO_HEDGE_WINDOW to adjust the duration. After a service restart, the parallel state is restored from recent task records. No browser extension upgrade is needed."
+    "1.6.16: rolling 24h video quota tracking, smart auto-cooldown and intra-task account failover (#89), plus admin API key verification and managed-deployment commit-drift notice fixes (#87/#88). Quota replies fast-fail in ~5-10s; only the exhausted account's video channel cools (30 minutes to 6 hours, escalating); video scheduling prefers the account with the fewest 24h completions; the admin page shows cooldown countdowns, 24h video counts and a manual clear-cooldown button.",
+    "Update the service only; browser extension 1.0.3 and userscript 1.1.2 are unchanged (older installs must still manually reload 1.0.3 in every browser profile)."
   ],
   "highlights_en": [
-    "1.6.14: faster videos while muse.ai is overloaded. A failed video turn takes 6-7 minutes before muse.ai reports the 503, and the retry is another full round. For 20 minutes after any overload reply, new video tasks now run on two idle accounts at once; the first finished video wins and the other attempt is cancelled at once (not booked as an account fault, not retried).",
-    "Nothing changes while muse.ai is healthy (one account); image tasks and tasks pinned to an account never run in parallel. Cost: during an overload each video uses two accounts' allowance. MUSE2API_VIDEO_HEDGE=0 turns it off, MUSE2API_VIDEO_HEDGE_WINDOW sets the duration. After a restart the state is restored from recent task records. No extension upgrade is needed."
+    "1.6.16: rolling 24h video quota tracking, smart auto-cooldown & intra-task account failover (#89) + admin auth & managed deployment notice fixes (#87/#88). Fast-fails on Muse rolling 24h video quota replies (~5-10s), places only the exhausted account's video channel on smart cooldown while seamlessly failing over within the same task, balances video jobs by lowest 24h video count, and adds cooldown badges & manual clear controls in the admin UI.",
+    "Admin UI fixes (#87/#88): isolates login badge state from public update checks, validates pasted API keys via /admin/status before overwriting, supports Enter-to-save and custom key formats, and suppresses false upgrade banners on same-version commit drift in managed container deployments.",
+    "Update the service only; browser extension 1.0.3 and userscript 1.1.2 are unchanged (older installs must still manually reload 1.0.3 in every browser profile)."
   ]
 }

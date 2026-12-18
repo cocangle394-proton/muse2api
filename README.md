@@ -38,6 +38,24 @@ Upload one product photo and get talking-head sales videos, story-style ad short
 ---
 
 
+## v1.6.16 Upgrade Notes
+
+- **Rolling 24h video quota tracking, auto-cooldown and intra-task failover (#89)**: Muse rolling 24-hour video quota replies are detected and fail fast in ~5-10 seconds instead of stalling 600 seconds or clicking an auto-generate-after-recovery option. The exhausted account's video channel cools for 30 minutes to 6 hours (escalating, rolling-window aware); image and chat are unaffected. The same video task automatically switches to a fresh account and continues. Video scheduling prefers the healthy account with the fewest completed videos in the last 24 hours, and the admin page shows the cooldown countdown, the 24h video count and a manual "Clear cooldown" button.
+- **Admin login-state and managed-deployment notice fixes (#87, #88)**: public update checks no longer flip the top-bar login badge; pasting an API Key validates it against `/admin/status` before overwriting the working key, with Enter to save and any custom key format accepted. Managed container deployments (`MUSE2API_MANAGED_DEPLOYMENT=1`) show "Same version, different commit" instead of a repeated upgrade banner when local and remote versions match and only the commit differs. Update the service only; the browser extension (1.0.3) and userscript (1.1.2) are unchanged.
+
+Rolling 24h video quota fast-fail, video-only smart cooldown, lowest-24h-usage scheduling, and intra-task account failover (#89), plus admin API key verification & managed deployment commit-drift notice fixes (#87, #88). Update the service only; extension (1.0.3) and userscript (1.1.2) are unchanged.
+
+
+## v1.6.15 Upgrade Notes
+
+- **Native One-Tap 30d/90d silent session renewal**: the native One-Tap passwordless protocol renews `hatch_sess` (+30d) and `__Host-hatch_one_tap` (+90d) automatically — proactively when the session, device or token enters its renewal window, and reactively when `/api/session` returns 401 — over each account's own proxy. A dead token is pruned automatically. Account expiry is now the earlier of the VM lease and the login session.
+- **Chat vision (#22/#77)**: `/v1/chat/completions` and `/v1/responses` accept `image_url` / `input_image`; images are really uploaded and seen by the model instead of being described as text.
+- **Lazy video viewer and built-in channel (#81/#82/#86/#79)**: muse.ai now shows poster-only video cards; generation opens the viewer to extract the real `<video>` stream and closes the dialog reliably, auto-clicks the "use the built-in channel" option when offered, and no longer mistakes a first-frame status reply for a refusal when the attachment mounts late.
+- **Chat stream and navigation reliability (#84, #85)**: a stalled first navigation is retried once with a second `Page.navigate`; multi-stage assistant output (background retrieval, long pauses with the Stop button still shown) is no longer cut off after 5 seconds.
+
+One-Tap 30d/90d silent passwordless renewal, chat vision, lazy video viewer extraction with built-in channel auto-pick, two-stage navigate retry and multi-stage chat stream fixes. Update the service only; the extension (1.0.3) and userscript (1.1.2) are unchanged.
+
+
 ## v1.6.12 Upgrade Notes
 
 - **Generated images restored to original size (#62)**: Since 2026-11-19, muse.ai chat only shows ~498px thumbnails; the original image only loads when you open the image viewer. Image tasks now automatically open the viewer to fetch the original (verified 1344x1792); if it cannot be fetched, the thumbnail is still returned and a note is written to the service log. Just update the service; the extension does not need an upgrade.
