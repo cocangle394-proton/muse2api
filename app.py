@@ -825,7 +825,8 @@ def _renew_and_persist(acc_id: str, wake_vm: bool = True, force: bool = False) -
 
 
 def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
-                     timeout: int, account_id: str | None):
+                     timeout: int, account_id: str | None,
+                     reference_images: list[str] | None = None):
     """Acquire a generation slot before the account lease; release both after cleanup."""
     import queue
     q = queue.Queue(maxsize=100)
@@ -880,7 +881,8 @@ def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
                     engine.start()
                     for chunk in engine.chat_stream(
                         cur_cookies, prompt, cur_exp, timeout,
-                        account_id=cur_id, stop_event=stop_event
+                        account_id=cur_id, stop_event=stop_event,
+                        reference_images=reference_images
                     ):
                         yielded = True
                         q.put(("data", chunk))
@@ -1227,12 +1229,52 @@ def _content_text(content) -> str:
                 t = item.get("type")
                 if t in (None, "text", "input_text", "output_text"):
                     parts.append(str(item.get("text") or ""))
-                elif t == "image_url":
+                elif t in ("image_url", "input_image"):
                     parts.append("[Image]")
             elif isinstance(item, str):
                 parts.append(item)
         return "\n".join(p for p in parts if p)
     return str(content)
+
+
+def chat_images(messages: list[ChatMessage]) -> list[str]:
+    """Collect image references from user messages (data URL / http(s) / Base64)
+    for a real upload to Muse.
+
+    Clients resend the whole history every turn, so dedupe by content; when
+    the count exceeds Muse's attachment limit, keep only the newest N
+    (earlier images are most likely stale, and the plain text still keeps
+    the [Image] placeholder so the context stays coherent).
+    """
+    refs: list[str] = []
+    for m in messages:
+        if (m.role or "").strip().lower() != "user":
+            continue
+        content = m.content
+        if not isinstance(content, list):
+            continue
+        for item in content:
+            if not isinstance(item, dict):
+                continue
+            t = item.get("type")
+            if t not in ("image_url", "input_image"):
+                continue
+            value = item.get("image_url")
+            if isinstance(value, dict):
+                value = value.get("url")
+            if isinstance(value, str) and value.strip():
+                refs.append(value.strip())
+    seen, unique = set(), []
+    for ref in refs:
+        key = hashlib.sha256(ref.encode()).hexdigest()
+        if key not in seen:
+            seen.add(key)
+            unique.append(ref)
+    if len(unique) > MAX_REFERENCE_IMAGES:
+        log.warning("Chat has %d images, over the limit; uploading only the newest %d",
+                    len(unique), MAX_REFERENCE_IMAGES)
+        unique = unique[-MAX_REFERENCE_IMAGES:]
+    return unique
 
 
 def build_chat_prompt(messages: list[ChatMessage]) -> str:
@@ -2263,6 +2305,10 @@ async def chat_completions(req: ChatRequest, response: Response = None, _=Depend
         # right before the user message, the model follows trailing instructions much more reliably.
         prompt = prompt + "\n\n" + tool_note
 
+    # Validate/normalize images into Data URLs first (invalid or oversized -> 400); text-only requests do nothing here.
+    refs = chat_images(req.messages)
+    images = await asyncio.to_thread(_prepare_reference_images, refs) if refs else []
+
     model = resolve_model(req.model, default="muse-spark")
     timeout = int(req.timeout or CFG.chat_timeout)
     acc = store.pick_account(rotate=True)
@@ -2297,7 +2343,9 @@ async def chat_completions(req: ChatRequest, response: Response = None, _=Depend
                         raw_out.append(piece)
                         yield piece
 
-                stream_gen = _tee(safe_chat_stream(cookies, prompt, expires, timeout, account_id=acc_id))
+                stream_gen = _tee(safe_chat_stream(
+                    cookies, prompt, expires, timeout, account_id=acc_id,
+                    reference_images=images))
                 if not tool_note:
                     for chunk in stream_gen:
                         for piece in _pace_text(chunk):
@@ -2360,7 +2408,9 @@ async def chat_completions(req: ChatRequest, response: Response = None, _=Depend
                                  headers=_usage_headers(_SSE_HEADERS))
 
     def run() -> str:
-        return "".join(safe_chat_stream(cookies, prompt, expires, timeout, account_id=acc_id))
+        return "".join(safe_chat_stream(
+            cookies, prompt, expires, timeout, account_id=acc_id,
+            reference_images=images))
 
     try:
         text = await asyncio.to_thread(run)
@@ -2411,6 +2461,8 @@ def _responses_messages(req: ResponsesRequest) -> list[ChatMessage]:
                                         content=item.get("content")))
             elif itype == "input_text":
                 msgs.append(ChatMessage(role="user", content=item.get("text")))
+            elif itype == "input_image":              # top-level image input item
+                msgs.append(ChatMessage(role="user", content=[item]))
             elif itype == "function_call_output":
                 msgs.append(ChatMessage(role="user", content="[Tool execution result]\n"
                                         + str(item.get("output") or "")))
@@ -2431,9 +2483,14 @@ async def responses_api(req: ResponsesRequest, response: Response = None, _=Depe
     Only the subset Codex actually uses is implemented: text in → text out (including streaming events).
     muse.ai never returns structured tool_calls; see the README for the tool-call boundaries.
     """
-    prompt = build_chat_prompt(_responses_messages(req))
+    messages = _responses_messages(req)
+    prompt = build_chat_prompt(messages)
     if not prompt:
         raise HTTPException(400, "input is empty")
+
+    # Same as /v1/chat/completions: input_image goes through a real image upload; zero overhead for plain text.
+    refs = chat_images(messages)
+    images = await asyncio.to_thread(_prepare_reference_images, refs) if refs else []
 
     model = resolve_model(req.model, default="muse-spark")
     timeout = int(req.timeout or CFG.chat_timeout)
@@ -2475,7 +2532,9 @@ async def responses_api(req: ResponsesRequest, response: Response = None, _=Depe
                     "part": {"type": "output_text", "text": "",
                              "annotations": []}})
                 full = ""
-                for chunk in safe_chat_stream(cookies, prompt, expires, timeout, account_id=acc_id):
+                for chunk in safe_chat_stream(
+                        cookies, prompt, expires, timeout, account_id=acc_id,
+                        reference_images=images):
                     full += chunk
                     yield _sse_event("response.output_text.delta", {
                         "type": "response.output_text.delta", "item_id": mid,
@@ -2501,7 +2560,9 @@ async def responses_api(req: ResponsesRequest, response: Response = None, _=Depe
                                  headers=_usage_headers(_SSE_HEADERS))
 
     def run() -> str:
-        return "".join(safe_chat_stream(cookies, prompt, expires, timeout, account_id=acc_id))
+        return "".join(safe_chat_stream(
+            cookies, prompt, expires, timeout, account_id=acc_id,
+            reference_images=images))
 
     try:
         text = await asyncio.to_thread(run)

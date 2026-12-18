@@ -1615,11 +1615,26 @@ class MuseEngine:
 
     def chat_stream(self, cookies: dict, prompt: str, expires: dict | None = None,
                     timeout: int | None = None, account_id: str | None = None,
-                    stop_event=None):
-        """Send a message, streaming incremental text via yield."""
+                    stop_event=None, reference_images: list[str] | None = None):
+        """Send a message, streaming incremental text via yield.
+
+        When reference_images is non-empty, the image attachments go into the
+        input box first (reusing the image-generation reference pipeline) and
+        the temp files are cleaned up after the reply ends or is interrupted;
+        text-only calls keep the original path with zero extra overhead.
+        """
         timeout = int(timeout or getattr(self.cfg, "chat_timeout", 300))
         self.ensure_page(cookies, expires, account_id=account_id)
         self.reset_thread(for_chat=True)
+        refs = list(reference_images or [])
+        upload = self._attach_images(refs) if refs else None
+        try:
+            yield from self._chat_stream_turn(prompt, timeout, stop_event)
+        finally:
+            if upload:
+                shutil.rmtree(upload["dir"], ignore_errors=True)
+
+    def _chat_stream_turn(self, prompt: str, timeout: int, stop_event):
         base_agent, base_text, _ = self._poll_chat()
         self._send(prompt)
 
