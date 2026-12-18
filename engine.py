@@ -1063,6 +1063,7 @@ class MuseEngine:
         "  var isVid = (tid || '').includes('video') || !!v;"
         "  var primary = isVid ? (v || img) : (img || v);"
         "  var src = primary ? (primary.currentSrc || primary.src || '') : '';"
+        "  var wrap = el.querySelector('[data-hatch-video-wrapper]');"
         "  if(src && !seen.has(src)){"
         "    seen.add(src);"
         "    list.push({"
@@ -1073,7 +1074,10 @@ class MuseEngine:
         "      vSrc: v ? (v.currentSrc || v.src || '') : '',"
         "      iSrc: img ? (img.currentSrc || img.src || '') : '',"
         "      w: primary ? (primary.videoWidth || primary.naturalWidth || 0) : 0,"
-        "      h: primary ? (primary.videoHeight || primary.naturalHeight || 0) : 0"
+        "      h: primary ? (primary.videoHeight || primary.naturalHeight || 0) : 0,"
+        "      videoWrapper: !!wrap,"
+        "      videoReady: wrap ? (wrap.getAttribute('data-hatch-video-ready') || '') : '',"
+        "      label: (wrap || el).getAttribute('aria-label') || ''"
         "    });"
         "  }"
         "}"
@@ -1275,6 +1279,9 @@ class MuseEngine:
         tried_covers = set()
         last_txt, txt_stable = "", 0
         refusal_last, refusal_stable = "", 0
+        option_clicks = 0
+        option_txt, option_stable = "", 0
+        option_retry_at = 0.0
         seen_stop = False
         previous_state = None
         last_activity = t_start
@@ -1298,10 +1305,14 @@ class MuseEngine:
                     # ...-presentation-video, while the <video> may not be mounted yet, so _ATT_JS's
                     # primary = v || img falls back to the cover img, whose src/w/h are all still frames.
                     # Only accept a real video source (vSrc / hasVideo / video extension).
+                    # Since Dec 2026 the page only draws the cover (data-hatch-video-wrapper;
+                    # the <video> mounts after the viewer is opened): such an attachment
+                    # is a candidate first, and the viewer supplies the real source.
                     is_match = (
                         has_video
                         or bool(v_src)
                         or src.endswith((".mp4", ".webm", ".mov"))
+                        or bool(a.get("videoWrapper"))
                     )
                 else:
                     is_match = ("image" in tid) or (not has_video and not src.endswith((".mp4", ".webm", ".mov")))
@@ -1309,16 +1320,23 @@ class MuseEngine:
                     matching_atts.append(a)
 
             att = matching_atts[-1] if matching_atts else None
-            if not att and expect == "video":
+            if expect == "video":
                 # Cover-only video: the model finished, but muse.ai only shows
                 # the poster until the viewer is opened. Try once per cover to
                 # open the viewer and mount the real <video>; a cover that
                 # never mounts keeps waiting until the outer deadline.
-                cover = next((a for a in atts
-                              if "video" in (a.get("tid") or "").lower()
-                              and a.get("hasImg") and not a.get("hasVideo")
-                              and (a.get("src") or "")
-                              and (a.get("src") or "") not in baseline_sources), None)
+                # A wrapper-only match counts as a cover too (never a result).
+                wrapper_att = None
+                if (att is not None and att.get("videoWrapper") and not att.get("vSrc")
+                        and not (att.get("src") or "").endswith((".mp4", ".webm", ".mov"))):
+                    wrapper_att = att
+                cover = wrapper_att
+                if cover is None and att is None:
+                    cover = next((a for a in atts
+                                  if "video" in (a.get("tid") or "").lower()
+                                  and a.get("hasImg") and not a.get("hasVideo")
+                                  and (a.get("src") or "")
+                                  and (a.get("src") or "") not in baseline_sources), None)
                 if cover is not None:
                     key = cover.get("src") or ""
                     if key not in tried_covers:
@@ -1328,6 +1346,8 @@ class MuseEngine:
                             opened = opener(cover, deadline)
                             if opened and (opened.get("vSrc") or "") not in baseline_sources:
                                 return opened
+                if wrapper_att is not None:
+                    att = None
             if att:
                 src = att.get("src") or ""
                 v_src = att.get("vSrc") or ""
@@ -1410,6 +1430,29 @@ class MuseEngine:
                 raise MuseGenerationError(
                     "Prompt was not delivered to the backend (Still sending / Delivery not confirmed); stopping the wait and retrying")
 
+            # Since Dec 2026, when the session has no MuseGate video connection the
+            # assistant replies with text only and offers a choice ("wait until the
+            # Muse channel is available" / "use the built-in channel for this one");
+            # unanswered, no attachment ever arrives. Video tasks auto-click the
+            # built-in channel option and keep waiting for the real video.
+            if (expect == "video" and option_clicks < 3 and cur_cnt > base_agent_cnt
+                    and cur_txt and not has_stop and len(atts) <= base_att_cnt):
+                if cur_txt == option_txt:
+                    option_stable += 1
+                else:
+                    option_txt, option_stable = cur_txt, 0
+                if option_stable >= 3 and time.time() >= option_retry_at:
+                    option_retry_at = time.time() + 3.0
+                    clicked = self._click_builtin_option()
+                    if clicked:
+                        option_clicks += 1
+                        option_txt, option_stable = "", 0
+                        last_txt, txt_stable = "", 0
+                        refusal_last, refusal_stable = "", 0
+                        log.info("[Video channel] Assistant only replied with text and offered a channel choice; auto-clicked: %s", clicked)
+            else:
+                option_txt, option_stable = "", 0
+
             refusal_source = cur_txt if cur_cnt > base_agent_cnt else (
                 tail if seen_stop and not has_stop and elapsed > 20.0 else "")
             refusal = self._media_refusal_text(refusal_source, expect)
@@ -1454,6 +1497,79 @@ class MuseEngine:
                     "Muse did not start a video task thread; the page stayed unresponsive after submission (wait stopped early)")
         return None
 
+    # ---------------- Video viewer / channel option ----------------
+    # Since Dec 2026 the video viewer (role=dialog) is the only place the real
+    # <video> mounts; the poster alone must never be delivered as a finished
+    # video. The lightbox ignores synthetic Escape events, so it is closed
+    # with its Close button or a real key event (see _close_viewer).
+    _BUILTIN_OPTION_JS = r"""(function(){
+      var bs=[].slice.call(document.querySelectorAll('div[class*="hatch-chat-groupable-bubble"]'))
+        .filter(function(b){return /hatch-agent-bubble-bg/.test(b.className||'');});
+      if(!bs.length) return '';
+      var last=bs[bs.length-1];
+      function txt(e){return (e.innerText||e.textContent||'').replace(/\s+/g,' ').trim();}
+      var cands=[].slice.call(last.querySelectorAll(
+        'button,a,[role="button"],[role="option"],[role="menuitem"],[tabindex]'));
+      var hits=cands.filter(function(e){
+        var t=txt(e);
+        if(!t||t.length>160) return false;
+        if(!e.getClientRects().length) return false;
+        if(/MuseGate|waitlist|waiting list|to-generate|not connected|not linked|decline|refuse|do not use|don't use|no built-in|quota|exhausted|used up|limit reached/i.test(t)) return false;
+        return /built[-\s]?in/i.test(t);
+      });
+      // Click only the deepest hit, never a container wrapping the option
+      var best=hits.filter(function(e){return !hits.some(function(o){return o!==e&&e.contains(o);});})[0];
+      if(!best) return '';
+      if(best.disabled||best.getAttribute('aria-disabled')==='true') return 'disabled';
+      var r=best.getBoundingClientRect();
+      best.click();
+      return JSON.stringify({t:txt(best), x:r.left+r.width/2, y:r.top+r.height/2});
+    })()"""
+    _ACTIVITY_JS = (
+        "(function(){"
+        "var bs=[].slice.call(document.querySelectorAll("
+        "'div[class*=\"hatch-chat-groupable-bubble\"]'))"
+        ".filter(function(b){return /hatch-agent-bubble-bg/.test(b.className||'');});"
+        "var lastTxt=bs.length?(bs[bs.length-1].innerText||''):'';"
+        "var stop=!!(document.querySelector('[data-testid=\"hatch-composer-stop-button\"]')"
+        "||document.querySelector('button[aria-label*=\"Stop\" i]'));"
+        "return JSON.stringify({cnt:bs.length,len:lastTxt.length,stop:stop});})()"
+    )
+
+    def _click_builtin_option(self) -> str:
+        """Click a "use the built-in channel" style option in the assistant bubble; return the clicked label, or an empty string."""
+        if not self.page:
+            return ""
+        try:
+            before = self.page.js(self._ACTIVITY_JS) or ""
+            raw = self.page.js(self._BUILTIN_OPTION_JS) or ""
+        except Exception as exc:  # noqa: BLE001
+            log.debug("builtin option click: %s", exc)
+            return ""
+        if not raw or raw == "disabled":
+            return ""
+        try:
+            info = json.loads(raw)
+        except Exception:  # noqa: BLE001
+            return ""
+        label = (info.get("t") or "").strip()
+        time.sleep(1.5)
+        try:
+            after = self.page.js(self._ACTIVITY_JS) or ""
+        except Exception:  # noqa: BLE001
+            after = before
+        if after == before and info.get("x") is not None:
+            # The JS click did not trigger a React event: retry with a real mouse click at the same coordinates
+            try:
+                for kind in ("mousePressed", "mouseReleased"):
+                    self.page.send("Input.dispatchMouseEvent",
+                                   {"type": kind, "x": info["x"], "y": info["y"],
+                                    "button": "left", "clickCount": 1})
+            except Exception as exc:  # noqa: BLE001
+                log.debug("builtin option real click: %s", exc)
+            time.sleep(1.0)
+        return label or "built-in channel"
+
     @staticmethod
     def _clean_model_text(text: str, limit: int = 240) -> str:
         clean = re.sub(r"\s+", " ", text or "").strip()
@@ -1472,12 +1588,24 @@ class MuseEngine:
                 r"\b(?:video|image|render|upload)\b[^.\n]{0,32}\bfailed\b",
                 text, re.I):
             return False
+        # A question ("Have I generated it ...?") is a check, not a delivery claim.
+        stripped = (text or "").strip()
+        if stripped.endswith("?") or re.match(
+                r"(?i)(?:have|has|did|do|does|is|are|can|could|should|would)\s", stripped):
+            return False
         return bool(re.search(
             r"\.(?:webp|png|jpe?g|mp4|webm)|imagine_media|deliverable|"
-            r"generated\s+.*image|verified\s+generated|artifact|"
+            r"generated\s+(?:(?!\bprompt\b)[^.\n])*image|verified\s+generated|artifact|"
+            r"\bwaiting for (?:the )?attachment\b[^.\n]{0,24}\b(?:to load|to appear|to mount)\b|"
+            # "I generated it using the image you uploaded as the first frame"
+            # (but not "generated a prompt using ... as the first frame").
+            r"(?:^|[.!?\n])\s*(?:I have|I've|I|we've|we)?\s*(?:already\s+)?"
+            r"(?:generated|created|rendered|made|produced)\b"
+            r"(?:(?!\bprompt\b)[^.\n]){0,60}?\b(?:using|with)\b"
+            r"(?:(?!\bprompt\b)[^.\n]){0,40}?\b(?:as the first frame|as the opening frame)\b|"
             r"\b(?:video|clip|image|picture|animation)\b[^.\n]{0,60}"
             r"\b(?:generated|created|rendered|completed|ready)\b|"
-            r"\b(?:generated|created|rendered|completed)\b[^.\n]{0,32}"
+            r"\b(?:generated|created|rendered|completed)\b(?:(?!\bprompt\b)[^.\n]){0,32}"
             r"\b(?:video|clip|image|picture|animation)\b", text, re.I))
 
     # Muse's agent reports its own media-backend outages in prose, e.g.
@@ -1817,7 +1945,47 @@ class MuseEngine:
             log.warning("No image larger than %sx%s appeared in the viewer; returning the thumbnail for now", w, h)
         return best
 
+    _CLOSE_VIEWER_BTN_JS = (
+        "(function(){var d=document.querySelector('[role=dialog],[aria-modal=true]');"
+        "if(!d)return 'none';"
+        "var b=d.querySelector('button[aria-label=\"Close\" i],button[aria-label*=\"close\" i]');"
+        "if(!b)return 'no-button';b.click();return 'clicked';})()"
+    )
+    _DIALOG_OPEN_JS = "!!document.querySelector('[role=dialog],[aria-modal=true]')"
+
     def _close_viewer(self):
+        """Close the media viewer.
+
+        The video viewer (data-hatch-media-lightbox) only accepts real key
+        presses: a synthetic JS Escape does nothing, so click the dialog's
+        Close button first, retry with a real Escape key, and only then fall
+        back to the old synthetic event.
+        """
+        if not self.page:
+            return
+        try:
+            state = self.page.js(self._CLOSE_VIEWER_BTN_JS)
+        except Exception:  # noqa: BLE001
+            state = "error"
+        if state == "none":
+            return
+        for attempt in ("button", "key"):
+            if attempt == "key":
+                try:
+                    for kind in ("keyDown", "keyUp"):
+                        self.page.send("Input.dispatchKeyEvent",
+                                       {"type": kind, "key": "Escape", "code": "Escape",
+                                        "windowsVirtualKeyCode": 27, "nativeVirtualKeyCode": 27})
+                except Exception:  # noqa: BLE001
+                    pass
+            deadline = time.time() + 2.0
+            while time.time() < deadline:
+                try:
+                    if not self.page.js(self._DIALOG_OPEN_JS):
+                        return
+                except Exception:  # noqa: BLE001
+                    return
+                time.sleep(0.2)
         try:
             self.page.js(self._CLOSE_VIEWER_JS)
         except Exception:  # noqa: BLE001
@@ -1845,7 +2013,7 @@ class MuseEngine:
                 cur = json.loads(raw) if raw else None
                 if cur and cur.get("src"):
                     return {**att, "vSrc": cur["src"], "src": cur["src"],
-                            "hasVideo": True,
+                            "hasVideo": True, "viewer": True,
                             "w": cur.get("w") or att.get("w") or 0,
                             "h": cur.get("h") or att.get("h") or 0}
             return None
@@ -2173,67 +2341,73 @@ class MuseEngine:
                 self._debug_dump("no-attachment")
                 raise MuseGenerationError("Timed out waiting for generation; no new result appeared")
 
-            data = mime = url = None
-            selected_src = (att.get("vSrc") if expect == "video" else None) or att.get("src") or ""
-            out_w, out_h = att.get("w"), att.get("h")
-            full = self._full_image_src(att) if expect == "image" else None
-            if full:
-                try:
-                    data, mime, url = self.extract_bytes(full["src"], expect=expect)
-                    out_w, out_h = full["w"], full["h"]
-                    log.info("Got the full-size image %sx%s (thumbnail in chat %sx%s)", full["w"], full["h"], att.get("w"), att.get("h"))
-                except Exception:  # noqa: BLE001
-                    data = mime = url = None
-                    log.warning("Failed to read the full-size image; using the thumbnail instead")
-                self._close_viewer()
             try:
-                if not data:
-                    data, mime, url = self.extract_bytes(selected_src, expect=expect)
-            except Exception:  # noqa: BLE001
-                self._debug_dump("extract-fail")
+                data = mime = url = None
+                selected_src = (att.get("vSrc") if expect == "video" else None) or att.get("src") or ""
+                out_w, out_h = att.get("w"), att.get("h")
+                full = self._full_image_src(att) if expect == "image" else None
+                if full:
+                    try:
+                        data, mime, url = self.extract_bytes(full["src"], expect=expect)
+                        out_w, out_h = full["w"], full["h"]
+                        log.info("Got the full-size image %sx%s (thumbnail in chat %sx%s)", full["w"], full["h"], att.get("w"), att.get("h"))
+                    except Exception:  # noqa: BLE001
+                        data = mime = url = None
+                        log.warning("Failed to read the full-size image; using the thumbnail instead")
+                    self._close_viewer()
+                try:
+                    if not data:
+                        data, mime, url = self.extract_bytes(selected_src, expect=expect)
+                except Exception:  # noqa: BLE001
+                    self._debug_dump("extract-fail")
 
-            if data and hashlib.sha256(data).hexdigest() in upload_hashes:
-                log.warning("Matched attachment is a reference item uploaded this time; ignoring and continuing to wait: %s", selected_src[:80])
-                baseline_sources |= {att.get(k) for k in ("src", "vSrc", "iSrc") if att.get(k)}
-                time.sleep(0.1)
-                continue
+                if data and hashlib.sha256(data).hexdigest() in upload_hashes:
+                    log.warning("Matched attachment is a reference item uploaded this time; ignoring and continuing to wait: %s", selected_src[:80])
+                    baseline_sources |= {att.get(k) for k in ("src", "vSrc", "iSrc") if att.get(k)}
+                    time.sleep(0.1)
+                    continue
 
-            if data:
-                ext = self._pick_ext(mime, url, expect)
+                if data:
+                    ext = self._pick_ext(mime, url, expect)
+                    name = f"{uuid.uuid4().hex}{ext}"
+                    dst = os.path.join(self.cfg.media_dir, name)
+                    with open(dst, "wb") as f:
+                        f.write(data)
+                    kind = "video" if ext in (".mp4", ".webm", ".mov") else "image"
+                    if expect == "video" and kind != "video":
+                        raise MuseGenerationError(f"Expected a video, but the extracted result is an image ({ext}); refusing to deliver an image as a video")
+                    return {"path": dst, "filename": name, "size": len(data), "ext": ext, "mime": mime,
+                            "kind": kind,
+                            "via": "blob", "attachment": att.get("tid"),
+                            "w": out_w, "h": out_h}
+
+                path = self._download_fallback(selected_src)
+                if not path:
+                    raise MuseGenerationError("Generated but the file could not be retrieved")
+                with open(path, "rb") as f:
+                    digest = hashlib.sha256(f.read()).hexdigest()
+                if digest in upload_hashes:
+                    os.remove(path)
+                    log.warning("Downloaded file is a reference item uploaded this time; ignoring and continuing to wait")
+                    baseline_sources |= {att.get(k) for k in ("src", "vSrc", "iSrc") if att.get(k)}
+                    time.sleep(0.1)
+                    continue
+                ext = os.path.splitext(path)[1].lower() or ".bin"
                 name = f"{uuid.uuid4().hex}{ext}"
                 dst = os.path.join(self.cfg.media_dir, name)
-                with open(dst, "wb") as f:
-                    f.write(data)
+                shutil.move(path, dst)
                 kind = "video" if ext in (".mp4", ".webm", ".mov") else "image"
                 if expect == "video" and kind != "video":
-                    raise MuseGenerationError(f"Expected a video, but the extracted result is an image ({ext}); refusing to deliver an image as a video")
-                return {"path": dst, "filename": name, "size": len(data), "ext": ext, "mime": mime,
+                    raise MuseGenerationError(f"Expected a video, but the downloaded result is an image ({ext}); refusing to deliver an image as a video")
+                return {"path": dst, "filename": name, "size": os.path.getsize(dst), "ext": ext, "mime": "",
                         "kind": kind,
-                        "via": "blob", "attachment": att.get("tid"),
-                        "w": out_w, "h": out_h}
-
-            path = self._download_fallback(selected_src)
-            if not path:
-                raise MuseGenerationError("Generated but the file could not be retrieved")
-            with open(path, "rb") as f:
-                digest = hashlib.sha256(f.read()).hexdigest()
-            if digest in upload_hashes:
-                os.remove(path)
-                log.warning("Downloaded file is a reference item uploaded this time; ignoring and continuing to wait")
-                baseline_sources |= {att.get(k) for k in ("src", "vSrc", "iSrc") if att.get(k)}
-                time.sleep(0.1)
-                continue
-            ext = os.path.splitext(path)[1].lower() or ".bin"
-            name = f"{uuid.uuid4().hex}{ext}"
-            dst = os.path.join(self.cfg.media_dir, name)
-            shutil.move(path, dst)
-            kind = "video" if ext in (".mp4", ".webm", ".mov") else "image"
-            if expect == "video" and kind != "video":
-                raise MuseGenerationError(f"Expected a video, but the downloaded result is an image ({ext}); refusing to deliver an image as a video")
-            return {"path": dst, "filename": name, "size": os.path.getsize(dst), "ext": ext, "mime": "",
-                    "kind": kind,
-                    "via": "download", "attachment": att.get("tid"),
-                    "w": att.get("w"), "h": att.get("h")}
+                        "via": "download", "attachment": att.get("tid"),
+                        "w": att.get("w"), "h": att.get("h")}
+            finally:
+                # The video came from the viewer: close it on every exit path,
+                # so a leftover dialog's old video is never mistaken for the next task's result.
+                if att.get("viewer"):
+                    self._close_viewer()
         raise MuseGenerationError("The page only returned the reference items uploaded this time; no new generation result appeared")
 
     @staticmethod
@@ -2260,6 +2434,10 @@ class MuseEngine:
                 ".filter(b=>b.offsetParent!==null)"
                 ".map(b=>b.getAttribute('aria-label')||b.innerText.trim().slice(0,20))"
                 ".filter(Boolean).slice(-40),"
+                "agentHtml:(()=>{var bs=[...document.querySelectorAll('div[class*=\"hatch-chat-groupable-bubble\"]')]"
+                ".filter(b=>/hatch-agent-bubble-bg/.test(b.className||''));"
+                "return bs.length?(bs[bs.length-1].outerHTML||'').slice(0,6000):'';})(),"
+                "dialogs:[...document.querySelectorAll('[role=dialog],[aria-modal=true]')].length,"
                 "tail:document.body.innerText.slice(-500)})")
             with open(os.path.join(self.cfg.data_dir, f"debug-{tag}.json"), "w",
                       encoding="utf-8") as f:

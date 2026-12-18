@@ -1497,6 +1497,16 @@ def build_video_prompt(r: VideoRequest, kinds: list[str] | None = None) -> str:
         else:
             parts.append(f"Brand-new text-to-video creation (purely text-based, never reference any historical images or context): generate a video (duration strictly {dur} seconds): {user_prompt}")
 
+    # Since Dec 2026 the Muse assistant asks first ("switch to the built-in channel?")
+    # when a session has no MuseGate video connection, and stalls forever unanswered.
+    # Authorize the built-in channel up front (the engine still auto-clicks the option as a fallback).
+    parts.append("Channel requirement: use Muse's built-in channel to generate and deliver the finished video file per the brief above; "
+                 "no need to ask me again about the channel or the MuseGate connection, and do not just keep a to-generate list")
+    # Since Dec 2026 the Muse assistant asks first ("switch to the built-in channel?")
+    # when a session has no MuseGate video connection, and stalls forever unanswered.
+    # Authorize the built-in channel up front (the engine still auto-clicks the option as a fallback).
+    parts.append("Channel requirement: use Muse's built-in channel to generate and deliver the finished video file per the brief above; "
+                 "no need to ask me again about the channel or the MuseGate connection, and do not just keep a to-generate list")
     if r.resolution:
         parts.append(f"Quality spec: {r.resolution}")
     if r.extra:
