@@ -60,7 +60,7 @@ from engine import (ESSENTIAL_COOKIES, MAX_REFERENCE_IMAGE_BYTES,
                     MAX_REFERENCE_IMAGES, MAX_REFERENCE_TOTAL_BYTES,
                     REFERENCE_MIME_EXT, MuseAuthError, MuseEngine, MuseGenerationError,
                     MuseModelRefusalError, RefImageSafetyError, reference_kind)
-from engine import MuseProxyError, MuseServiceBusyError, MuseSessionUnavailable
+from engine import MuseProxyError, MuseQuotaExhaustedError, MuseServiceBusyError, MuseSessionUnavailable
 from muse_login import start_login
 from store import (EPHEMERAL_AUTH_COOKIES, Store, account_expiry,
                      clean_auth_cookies, min_expiry, needs_one_tap_renewal)
@@ -74,6 +74,7 @@ log = logging.getLogger("muse2api")
 
 # Muse media-backend outages ("video service overloaded (503)") are retried; see _run_generation_locked.
 BUSY_RETRIES = max(0, int(os.environ.get("MUSE2API_BUSY_RETRIES", "3")))
+QUOTA_RETRIES = max(1, int(os.environ.get("MUSE2API_QUOTA_RETRIES", "4")))
 BUSY_RETRY_DELAY = max(0.0, float(os.environ.get("MUSE2API_BUSY_RETRY_DELAY", "20")))
 BUSY_RETRY_MIN_REMAINING = max(0.0, float(os.environ.get("MUSE2API_BUSY_RETRY_MIN_REMAINING", "180")))
 # While muse.ai is overloaded a failed video turn costs 6-7 minutes before it says so.
@@ -213,8 +214,10 @@ class AccountPoolManager:
 
     def acquire(self, account_id: str | None = None, preferred_id: str | None = None,
                 rotate: bool = True, force_rotate: bool = False,
-                timeout: float | None = 60.0, record_use: bool = True) -> dict:
+                timeout: float | None = 60.0, record_use: bool = True,
+                kind: str | None = None, extra_exclude: set[str] | None = None) -> dict:
         deadline = None if timeout is None else time.monotonic() + timeout
+        extra = set(extra_exclude or ())
         with self.cond:
             while True:
                 remaining = None if deadline is None else deadline - time.monotonic()
@@ -229,14 +232,18 @@ class AccountPoolManager:
                         self.busy_accounts.add(account_id)
                         return acc
                 else:
-                    pref = preferred_id if preferred_id not in self.busy_accounts else None
-                    acc = self.store.pick_account(
+                    excl = self.busy_accounts | extra
+                    pref = preferred_id if preferred_id not in excl else None
+                    pick_kw = dict(
                         preferred_id=pref,
                         rotate=rotate,
                         force_rotate=force_rotate,
-                        exclude_ids=self.busy_accounts,
+                        exclude_ids=excl,
                         record_use=record_use,
                     )
+                    if kind is not None:
+                        pick_kw["kind"] = kind
+                    acc = self.store.pick_account(**pick_kw)
                     if acc:
                         self.busy_accounts.add(acc["id"])
                         return acc
@@ -244,6 +251,15 @@ class AccountPoolManager:
                 live = [a for a in self.store.accounts if a.get("enabled", True) and a.get("cookies")]
                 if not live:
                     raise MuseAuthError("No accounts available; please import cookies on the admin page first")
+                if not account_id and kind == "video" and not self.store.has_non_cooling_video_account(extra):
+                    earliest = self.store.earliest_video_cooldown(extra)
+                    if earliest and earliest > int(time.time()):
+                        mins = max(1, int((earliest - time.time()) / 60))
+                        wake = time.strftime("%H:%M", time.localtime(earliest))
+                        raise MuseQuotaExhaustedError(
+                            f"All available accounts' 24-hour video quota is cooling; earliest auto-recovery in about {mins} minutes ({wake})"
+                        )
+                    raise MuseQuotaExhaustedError("No uncooled video account is available; try again later or import a new account")
 
                 self.cond.wait(timeout=0.5 if remaining is None else min(remaining, 0.5))
 
@@ -1655,7 +1671,7 @@ def _run_generation(prompt: str, kind: str, timeout: int,
     if not acquired:
         raise MuseGenerationError("Queue time limit reached; generation has not started yet. Please retry later or adjust the standalone queue time limit")
     if (kind == "video" and not account_id and VIDEO_HEDGE and _overload_recent()
-            and _idle_account_count() >= 2 and GEN_LOCK.acquire(blocking=False)):
+            and _idle_account_count("video") >= 2 and GEN_LOCK.acquire(blocking=False)):
         # Both slots now belong to the two parallel attempts, which release them.
         return _run_generation_hedged(prompt, kind, timeout, on_progress, reference_image,
                                       reference_images, on_acquired, on_account, on_queue,
@@ -1670,17 +1686,21 @@ def _run_generation(prompt: str, kind: str, timeout: int,
         GEN_LOCK.release()
 
 
-def _idle_account_count() -> int:
+def _idle_account_count(kind: str | None = None) -> int:
+    now = time.time()
     with ACCOUNT_POOL.cond:
         busy = set(ACCOUNT_POOL.busy_accounts)
     return sum(1 for a in store.accounts
-               if a.get("enabled", True) and a.get("cookies") and a.get("id") not in busy)
+               if a.get("enabled", True) and a.get("cookies")
+               and a.get("ok") is not False
+               and a.get("id") not in busy
+               and (kind != "video" or (a.get("video_cooldown_until") or 0) <= now))
 
 
 def _hedge_error(errors: list[BaseException]) -> BaseException:
     """Report the failure that tells the caller the most."""
     real = [e for e in errors if not isinstance(e, MuseCancelledError)] or errors
-    for kind in (MuseModelRefusalError, MuseServiceBusyError):
+    for kind in (MuseModelRefusalError, MuseQuotaExhaustedError, MuseServiceBusyError):
         for exc in real:
             if isinstance(exc, kind):
                 return exc
@@ -1771,23 +1791,29 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
                 deadline += waited
             _generation_callback(on_queue, queued)
 
-    cur_acc = lease(account_id=account_id, preferred_id=None, rotate=True)
+    tried_ids: set[str] = set()
+    cur_acc = lease(account_id=account_id, preferred_id=None, rotate=True, kind=kind)
     if deadline is None:
         deadline = time.monotonic() + max(1, timeout)
     last_exc = None
     try:
         if on_acquired:
             on_acquired()
-        # Two attempts for ordinary failures; a temporary Muse media outage
+        # Two attempts for ordinary failures; quota exhaustion gets up to QUOTA_RETRIES
+        # instant failovers onto fresh accounts; a temporary Muse media outage
         # (MuseServiceBusyError) earns up to BUSY_RETRIES extra attempts after a pause.
-        attempt_limit, busy_used, attempt, first_busy = 2, 0, -1, None
+        attempt_limit, busy_used, quota_used, attempt, first_busy = 2, 0, 0, -1, None
         while True:
             attempt += 1
             busy = isinstance(last_exc, MuseServiceBusyError)
+            quota_hit = isinstance(last_exc, MuseQuotaExhaustedError)
             if busy:
                 first_busy = first_busy or last_exc
             if busy and busy_used < BUSY_RETRIES:
                 busy_used += 1
+                attempt_limit += 1
+            if quota_hit and not account_id and quota_used < QUOTA_RETRIES:
+                quota_used += 1
                 attempt_limit += 1
             if attempt >= attempt_limit:
                 break
@@ -1798,6 +1824,8 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
                 if last_exc is not None:
                     break
                 raise MuseGenerationError("Generation time limit reached (excluding queue time); stopped waiting")
+            if quota_hit and deadline - time.monotonic() < 60:
+                break
             if busy:
                 # Each Muse turn already retries internally for minutes; only start
                 # another one when it can still finish inside the generation budget.
@@ -1812,16 +1840,21 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
             if attempt > 0:
                 old_id = cur_acc["id"] if cur_acc else None
                 if old_id:
+                    if not busy:
+                        tried_ids.add(old_id)
                     ACCOUNT_POOL.release(old_id)
                 cur_acc = None
                 try:
-                    alt = lease(rotate=True, force_rotate=True)
-                except (MuseAuthError, MuseGenerationError):
-                    raise last_exc
+                    alt = lease(rotate=True, force_rotate=True, kind=kind,
+                                extra_exclude=None if busy else tried_ids)
+                except (MuseAuthError, MuseGenerationError) as lease_err:
+                    raise (lease_err if isinstance(lease_err, MuseQuotaExhaustedError) else last_exc)
                 cur_acc = alt
                 # An outage is not tied to the account, so the same one may retry it.
                 if not alt or (old_id and alt["id"] == old_id and not busy):
                     break
+                if quota_hit:
+                    log.info("[Quota failover] Account %s cooled down; switched to account %s to continue generation", old_id, cur_acc["id"])
             _generation_callback(on_account, cur_acc["id"], attempt + 1)
             try:
                 _bind_account_proxy(cur_acc)
@@ -1845,6 +1878,8 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
                                       account_id=cur_acc["id"], on_progress=on_progress,
                                       reference_image=reference_image, **engine_kwargs)
                 store.mark(cur_acc["id"], True, "")
+                if kind == "video":
+                    store.record_video_success(cur_acc["id"])
                 _sync_cookies(cur_acc["id"])
                 return res, cur_acc["id"]
             except Exception as exc:  # noqa: BLE001 - dispatched below
@@ -1853,7 +1888,7 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
                     raise MuseCancelledError("The other parallel attempt already delivered; this attempt was cancelled") from exc
                 if isinstance(exc, MuseServiceBusyError):
                     _note_overload()
-                last_exc = _record_generation_failure(cur_acc, exc)
+                last_exc = _record_generation_failure(cur_acc, exc, kind=kind)
             if on_error:
                 on_error(str(last_exc))
         # A retry that only ran out of time says less than the outage that caused it.
@@ -1868,7 +1903,7 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
         _clear_account_proxy()
 
 
-def _record_generation_failure(cur_acc: dict, exc: Exception) -> Exception:
+def _record_generation_failure(cur_acc: dict, exc: Exception, kind: str = "video") -> Exception:
     """Book one failed attempt against its account and return the error to keep."""
     if isinstance(exc, MuseAuthError):
         store.mark(cur_acc["id"], False, str(exc))
@@ -1878,8 +1913,29 @@ def _record_generation_failure(cur_acc: dict, exc: Exception) -> Exception:
         store.touch_keepalive(cur_acc["id"], None, f"Proxy error: {str(exc)[:160]}")
         engine.close_current_page()
         return exc
+    if isinstance(exc, MuseQuotaExhaustedError):
+        if kind == "video":
+            until = store.mark_video_cooldown(cur_acc["id"], str(exc), mode="quota")
+            log.warning("[Quota cooldown] Account %s hit the 24h video quota; auto-cooled until %s",
+                        cur_acc["id"], time.strftime("%H:%M", time.localtime(until)))
+        else:
+            store.mark(cur_acc["id"], True, f"Quota limited: {str(exc)[:180]}")
+        try:
+            engine.reset_thread()
+        except Exception:
+            pass
+        return exc
     if isinstance(exc, MuseGenerationError):
-        store.mark(cur_acc["id"], True, f"Task error: {str(exc)[:200]}")
+        if kind == "video" and "Timed out waiting for generation" in str(exc):
+            v_cnt = len(store._prune_video_ts(cur_acc))
+            if v_cnt >= store.VIDEO_TIMEOUT_HIGH_USAGE or not _overload_recent():
+                until = store.mark_video_cooldown(cur_acc["id"], str(exc), mode="timeout")
+                log.warning("[Timeout cooldown] Account %s video generation timed out; auto-cooled until %s",
+                            cur_acc["id"], time.strftime("%H:%M", time.localtime(until)))
+            else:
+                store.mark(cur_acc["id"], True, f"Timeout during overload: {str(exc)[:180]}")
+        else:
+            store.mark(cur_acc["id"], True, f"Task error: {str(exc)[:200]}")
         try:
             engine.reset_thread()
         except Exception:
@@ -3401,6 +3457,14 @@ async def query_quota(aid: str, _=Depends(auth)):
         raise HTTPException(502, str(exc)) from exc
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(502, f"Quota query failed: {exc}") from exc
+
+
+@app.post("/admin/accounts/{aid}/clear-cooldown")
+async def clear_account_cooldown(aid: str, _=Depends(auth)):
+    if not store.get_account(aid):
+        raise HTTPException(404, "Account not found")
+    store.clear_video_cooldown(aid)
+    return {"ok": True}
 
 
 @app.post("/admin/quota")

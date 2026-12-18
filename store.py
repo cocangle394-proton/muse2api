@@ -191,6 +191,7 @@ class Store:
                 a["expires_at"] = account_expiry(
                     ce, a.get("expiry_anchor") or a.get("created_at"))
         self.tasks: dict[str, dict] = _read(cfg.tasks_file, {})
+        self.seed_video_history_from_tasks()
         self.default_proxy_file = os.path.join(cfg.data_dir, DEFAULT_PROXY_FILENAME)
         self._default_proxy = _load_default_proxy(self.default_proxy_file)
 
@@ -271,6 +272,13 @@ class Store:
                     not _is_pos(ce.get(ONE_TAP_COOKIE)) or int(ce[ONE_TAP_COOKIE]) > now
                 )
                 item["one_tap_due"] = needs_one_tap_renewal(ck, ce, now)
+                vts = self._prune_video_ts(a, now)
+                v_until = int(a.get("video_cooldown_until") or 0)
+                item["video_24h_count"] = len(vts)
+                item["video_next_slot_at"] = (min(vts) + 86400) if vts else None
+                item["video_cooldown_until"] = v_until if v_until > now else None
+                item["video_cooldown_left"] = max(0, v_until - now)
+                item["video_cooldown_reason"] = (a.get("video_cooldown_reason") or "") if v_until > now else ""
                 item["cookie_count"] = len(ck)
                 item["essential_ok"] = all(ck.get(n) for n in ESSENTIAL_COOKIES)
                 # Whether the expiry is hatch_vml's measured expires or estimated from the "2-day lifetime"
@@ -285,13 +293,199 @@ class Store:
             _write(self.cfg.accounts_file, self.accounts)
             return len(self.accounts) != n
 
+    VIDEO_WINDOW_SEC = 86400
+    VIDEO_QUOTA_MIN_COOLDOWN = 1800      # At least 30 minutes of cooldown
+    VIDEO_QUOTA_MAX_COOLDOWN = 6 * 3600  # One cooldown lasts at most 6 hours, then re-probe automatically
+    VIDEO_QUOTA_BUFFER_SEC = 300         # Keep 5 extra minutes after the oldest 24h record rolls off
+    VIDEO_TIMEOUT_SHORT_COOLDOWN = 1200  # A fresh account's one-off timeout cools for 20 minutes
+    VIDEO_TIMEOUT_HIGH_USAGE = 25        # 24h completions >= 25 plus a timeout likely means the quota is full
+
+    @classmethod
+    def _prune_video_ts(cls, acc: dict, now: float | None = None) -> list[int]:
+        cur = int(now if now is not None else time.time())
+        cutoff = cur - cls.VIDEO_WINDOW_SEC
+        raw = acc.get("video_timestamps") or []
+        cleaned = sorted(int(x) for x in raw if isinstance(x, (int, float)) and int(x) > cutoff)
+        return cleaned
+
+    def is_video_cooling(self, acc: dict, now: float | None = None) -> bool:
+        cur = now if now is not None else time.time()
+        return (acc.get("video_cooldown_until") or 0) > cur
+
+    def earliest_video_cooldown(self, exclude_ids: set[str] | None = None) -> int | None:
+        with _LOCK:
+            now = int(time.time())
+            excl = set(exclude_ids or [])
+            live = [a for a in self.accounts
+                    if a.get("enabled", True) and a.get("cookies")
+                    and a.get("ok") is not False and a["id"] not in excl]
+            if not live:
+                return None
+            if any((a.get("video_cooldown_until") or 0) <= now for a in live):
+                return 0
+            return min(int(a.get("video_cooldown_until") or 0) for a in live)
+
+    def has_non_cooling_video_account(self, exclude_ids: set[str] | None = None) -> bool:
+        with _LOCK:
+            now = time.time()
+            excl = set(exclude_ids or [])
+            return any(
+                a.get("enabled", True) and a.get("cookies")
+                and a.get("ok") is not False
+                and a["id"] not in excl
+                and (a.get("video_cooldown_until") or 0) <= now
+                for a in self.accounts
+            )
+
+    def record_video_success(self, aid: str):
+        with _LOCK:
+            now = int(time.time())
+            for a in self.accounts:
+                if a["id"] == aid:
+                    vts = self._prune_video_ts(a, now)
+                    vts.append(now)
+                    a["video_timestamps"] = vts
+                    a["video_cooldown_until"] = 0
+                    a["video_cooldown_reason"] = ""
+                    a["video_quota_streak"] = 0
+                    a["video_timeout_streak"] = 0
+                    break
+            _write(self.cfg.accounts_file, self.accounts)
+
+    def mark_video_cooldown(self, aid: str, reason: str, mode: str = "quota") -> int:
+        with _LOCK:
+            now = int(time.time())
+            until = now + self.VIDEO_QUOTA_MIN_COOLDOWN
+            for a in self.accounts:
+                if a["id"] != aid:
+                    continue
+                vts = self._prune_video_ts(a, now)
+                a["video_timestamps"] = vts
+                rolling_wake = (min(vts) + self.VIDEO_WINDOW_SEC + self.VIDEO_QUOTA_BUFFER_SEC) if vts else 0
+
+                if mode == "quota":
+                    streak = int(a.get("video_quota_streak") or 0) + 1
+                    a["video_quota_streak"] = streak
+                    esc = (3600, 7200, 14400, 21600)[min(streak - 1, 3)]
+                    if streak == 1 and rolling_wake > now:
+                        until = max(now + self.VIDEO_QUOTA_MIN_COOLDOWN,
+                                    min(rolling_wake, now + self.VIDEO_QUOTA_MAX_COOLDOWN))
+                    else:
+                        cand = max(now + esc, rolling_wake) if rolling_wake > now else (now + esc)
+                        until = min(cand, now + self.VIDEO_QUOTA_MAX_COOLDOWN)
+                else:
+                    t_streak = int(a.get("video_timeout_streak") or 0) + 1
+                    a["video_timeout_streak"] = t_streak
+                    if len(vts) >= self.VIDEO_TIMEOUT_HIGH_USAGE or t_streak >= 2:
+                        if rolling_wake > now:
+                            until = max(now + 3600, min(rolling_wake, now + self.VIDEO_QUOTA_MAX_COOLDOWN))
+                        else:
+                            until = now + (3600 if t_streak == 1 else 7200)
+                    else:
+                        until = now + self.VIDEO_TIMEOUT_SHORT_COOLDOWN
+
+                a["video_cooldown_until"] = int(until)
+                a["video_cooldown_reason"] = (reason or "")[:200]
+                wake_str = time.strftime("%H:%M", time.localtime(until))
+                tag = "quota cooldown" if mode == "quota" else "timeout cooldown"
+                a["ok"] = True
+                a["note"] = f"Video {tag} until {wake_str} (24h completed {len(vts)}): {(reason or '')[:140]}"
+                a["checked_at"] = now
+                break
+            _write(self.cfg.accounts_file, self.accounts)
+            return int(until)
+
+    def clear_video_cooldown(self, aid: str) -> bool:
+        with _LOCK:
+            now = int(time.time())
+            changed = False
+            for a in self.accounts:
+                if a["id"] == aid:
+                    a["video_cooldown_until"] = 0
+                    a["video_cooldown_reason"] = ""
+                    a["video_quota_streak"] = 0
+                    a["video_timeout_streak"] = 0
+                    a["video_cooldown_cleared_at"] = now
+                    note = a.get("note") or ""
+                    if note.startswith("Video quota cooldown") or note.startswith("Video timeout cooldown"):
+                        a["note"] = "Video cooldown cleared manually"
+                    changed = True
+                    break
+            if changed:
+                _write(self.cfg.accounts_file, self.accounts)
+            return changed
+
+    def seed_video_history_from_tasks(self):
+        """On startup, backfill each account's rolling 24h video count and cooldown state from tasks.json history."""
+        with _LOCK:
+            now = int(time.time())
+            cutoff = now - self.VIDEO_WINDOW_SEC
+            by_acc_ok: dict[str, list[int]] = {}
+            by_acc_latest: dict[str, dict] = {}
+            tasks_iter = self.tasks.values() if isinstance(self.tasks, dict) else (self.tasks or [])
+            for t in tasks_iter:
+                if not isinstance(t, dict) or t.get("kind") != "video":
+                    continue
+                aid = t.get("account")
+                if not aid:
+                    continue
+                ts = int(t.get("created_at") or 0)
+                st = t.get("status")
+                if st == "completed" and ts > cutoff:
+                    by_acc_ok.setdefault(aid, []).append(ts)
+                if st not in ("completed", "failed"):
+                    continue
+                err_s = str(t.get("error") or "")
+                if st == "failed" and any(ign in err_s for ign in ("Service restart interrupted", "already delivered", "cancelled")):
+                    continue
+                prev = by_acc_latest.get(aid)
+                if prev is None or ts > int(prev.get("created_at") or 0):
+                    by_acc_latest[aid] = t
+
+            changed = False
+            for a in self.accounts:
+                aid = a["id"]
+                existing = self._prune_video_ts(a, now)
+                merged = list(existing)
+                for ts in sorted(by_acc_ok.get(aid, [])):
+                    if not any(abs(ts - x) <= 5 for x in merged):
+                        merged.append(ts)
+                merged.sort()
+                if merged != (a.get("video_timestamps") or []):
+                    a["video_timestamps"] = merged
+                    changed = True
+
+                latest = by_acc_latest.get(aid)
+                if latest and latest.get("status") == "failed":
+                    fts = int(latest.get("updated_at") or latest.get("created_at") or 0)
+                    cleared_at = int(a.get("video_cooldown_cleared_at") or 0)
+                    cur_until = int(a.get("video_cooldown_until") or 0)
+                    err_txt = str(latest.get("error") or "")
+                    if now - fts <= 6 * 3600 and fts > cleared_at and cur_until <= now:
+                        is_quota = any(k in err_txt for k in ("quota", "exhausted", "used up", "limit reached", "out of credits"))
+                        is_hi_timeout = ("Timed out waiting for generation" in err_txt and len(merged) >= self.VIDEO_TIMEOUT_HIGH_USAGE)
+                        if is_quota or is_hi_timeout:
+                            rolling_wake = (min(merged) + self.VIDEO_WINDOW_SEC + self.VIDEO_QUOTA_BUFFER_SEC) if merged else 0
+                            until = max(now + self.VIDEO_QUOTA_MIN_COOLDOWN,
+                                        min(rolling_wake, now + self.VIDEO_QUOTA_MAX_COOLDOWN)) if rolling_wake > now else (fts + 2 * 3600)
+                            if until > now:
+                                a["video_cooldown_until"] = int(until)
+                                a["video_cooldown_reason"] = err_txt[:200]
+                                a["video_quota_streak"] = max(1, int(a.get("video_quota_streak") or 0))
+                                wake_str = time.strftime("%H:%M", time.localtime(until))
+                                a["note"] = f"Video quota cooldown until {wake_str} (24h completed {len(merged)}): {err_txt[:130]}"
+                                changed = True
+            if changed:
+                _write(self.cfg.accounts_file, self.accounts)
+
     def pick_account(self, preferred_id: str | None = None, rotate: bool = True,
                      force_rotate: bool = False, exclude_id: str | None = None,
                      exclude_ids: set[str] | list[str] | None = None,
-                     record_use: bool = True) -> dict | None:
-        """Pick a usable account: prefer reusing the currently warmed-up healthy account (less reconnect time when switching), auto-rotating every 15 uses or on error.
-        exclude_ids: set of account IDs to exclude (e.g. accounts held by other concurrent threads)."""
+                     record_use: bool = True, kind: str | None = None) -> dict | None:
+        """Pick a usable account: video tasks skip accounts in 24h quota cooldown and spread load by lowest 24h completed count.
+        exclude_ids: set of account IDs to exclude (e.g. accounts held by other concurrent threads or already tried and failed in this task)."""
         with _LOCK:
+            now = time.time()
             live = [a for a in self.accounts if a.get("enabled", True) and a.get("cookies")]
             if not live:
                 return None
@@ -307,24 +501,39 @@ class Store:
                     return None
                 elif len(live) > 1:
                     live = [a for a in live if a["id"] != exclude_id] or live
-            if preferred_id and not rotate and not force_rotate:
-                for a in live:
-                    if a["id"] == preferred_id and a.get("ok") is not False:
-                        self._sticky_id = preferred_id
-                        self._sticky_count = 1
-                        if record_use:
-                            a["last_used"] = time.time()
-                            a["use_count"] = a.get("use_count", 0) + 1
-                            _write(self.cfg.accounts_file, self.accounts)
-                        return a
-            healthy = [a for a in live if a.get("ok") is not False]
-            candidates = healthy if healthy else live
-            candidates.sort(key=lambda a: (a.get("last_used") or 0.0, a.get("use_count") or 0))
+            is_video = (kind == "video")
+            if is_video:
+                ready = [a for a in live if a.get("ok") is not False and (a.get("video_cooldown_until") or 0) <= now]
+                if not ready:
+                    return None
+                candidates = ready
+            else:
+                if preferred_id and not rotate and not force_rotate:
+                    for a in live:
+                        if a["id"] == preferred_id and a.get("ok") is not False:
+                            self._sticky_id = preferred_id
+                            self._sticky_count = 1
+                            if record_use:
+                                a["last_used"] = now
+                                a["use_count"] = a.get("use_count", 0) + 1
+                                _write(self.cfg.accounts_file, self.accounts)
+                            return a
+                healthy = [a for a in live if a.get("ok") is not False]
+                candidates = healthy if healthy else live
+
+            if is_video:
+                candidates.sort(key=lambda a: (
+                    len(self._prune_video_ts(a, now)),
+                    a.get("last_used") or 0.0,
+                    a.get("use_count") or 0,
+                ))
+            else:
+                candidates.sort(key=lambda a: (a.get("last_used") or 0.0, a.get("use_count") or 0))
             acc = candidates[0]
             self._sticky_id = acc["id"]
             self._sticky_count = 1
             if record_use:
-                acc["last_used"] = time.time()
+                acc["last_used"] = now
                 acc["use_count"] = acc.get("use_count", 0) + 1
                 _write(self.cfg.accounts_file, self.accounts)
             return acc

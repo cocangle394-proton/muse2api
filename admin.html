@@ -974,6 +974,9 @@ const I18N_EN = {
   "Separate queue timeout (seconds; 0 = unlimited)": "Separate queue timeout (seconds; 0 = unlimited)",
   "Save queue settings": "Save queue settings",
   "Queue settings saved": "Queue settings saved",
+  "Clear video cooldown": "Clear video cooldown",
+  "Video cooldown cleared for this account": "Video cooldown cleared for this account",
+  "Completed videos in rolling 24h window": "Completed videos in rolling 24h window",
 
 "Play video": "Play video",
   "Close preview": "Close preview",
@@ -1453,6 +1456,11 @@ const I18N_EN_PATTERNS = ([
   ["Account proxy request failed \((.*?)\); check the proxy connection or credentials. Direct fallback was not used", "Account proxy request failed ($1); check the proxy connection or credentials. Direct fallback was not used"],
   ["VM wake or verification through the account proxy failed \((.*?)\); direct fallback was not used", "VM wake or verification through the account proxy failed ($1); direct fallback was not used"],
   ["Proxy error: (.*)", "Proxy error: $1"],
+  ["Failed to clear cooldown: (.*)", "Failed to clear cooldown: $1"],
+  ["Cooldown (.*)", "Cooldown $1"],
+  ["24h video: (\\d+)", "24h video: $1"],
+  ["Oldest slot frees at (.*)", "Oldest slot frees at $1"],
+  ["Video auto-cooldown until (.*?) \\(skipped for video; image/chat unaffected\\)", "Video auto-cooldown until $1 (skipped for video; image/chat unaffected)"],
   ["Egress IP: (.*)", "Egress IP: $1"],
   ["Workspace status: (.*)", "Workspace status: $1"],
   ["(\\d+) seconds ago", "$1s ago"],
@@ -1891,10 +1899,25 @@ async function rotateKey(){
 }
 
 /* ================= QuotaShow ================= */
+function fmtCooldownLeft(sec){
+  const s = Math.max(0, Number(sec) || 0);
+  if (s < 60) return '<1m';
+  const h = Math.floor(s / 3600);
+  const m = Math.ceil((s % 3600) / 60);
+  return h > 0 ? `${h}h${m}m` : `${m}m`;
+}
+function videoUsageLine(a){
+  if (a.video_24h_count == null) return '';
+  const cnt = Number(a.video_24h_count || 0);
+  const cls = cnt >= 30 ? 'color:var(--bad)' : cnt >= 20 ? 'color:var(--warn)' : 'color:var(--muted)';
+  const nextStr = a.video_next_slot_at ? `\nOldest slot frees at ${fmtTime(a.video_next_slot_at)}` : '';
+  return `<div class="mono" style="font-size:11px;margin-top:2px;${cls}" title="Completed videos in rolling 24h window${nextStr}">24h video: ${cnt}</div>`;
+}
 function quotaBadge(a){
   const q = a.quota;
+  const vline = videoUsageLine(a);
   if (!q || !q.found){
-    return '<span class="badge mute" title="Not checked yet. Click \"Quota\" under Actions to query it live">Unchecked</span>';
+    return '<span class="badge mute" title="Not checked yet. Click \"Quota\" under Actions to query it live">Unchecked</span>' + vline;
   }
   const pct = (q.weekly_used_pct != null) ? q.weekly_used_pct : null;
   const cls = pct == null ? 'info' : pct < 50 ? 'ok' : pct < 80 ? 'warn' : 'bad';
@@ -1908,7 +1931,7 @@ function quotaBadge(a){
   const main = pct != null ? `${plan} · ${pct}% used` : plan;
   const age = q.checked_at ? `<div class="mono" style="font-size:10px;color:var(--muted);margin-top:2px">checked ${ago(q.checked_at)}</div>` : '';
   const sub = (q.extra_left ? `<div class="mono" style="font-size:11px;color:var(--muted);margin-top:2px">+${esc(q.extra_left)}</div>` : '') + age;
-  return `<span class="badge ${cls}" title="${esc(title)}">${esc(main)}</span>${sub}`;
+  return `<span class="badge ${cls}" title="${esc(title)}">${esc(main)}</span>${sub}${vline}`;
 }
 
 async function queryQuota(aid, btn){
@@ -2057,10 +2080,13 @@ async function loadPool(){
                   : ok === false ? '<span class="badge bad">● Error</span>'
                   : '<span class="badge warn">○ Untested</span>';
       const miss = a.essential_ok ? '' : ' <span class="badge bad" title="Core cookies missing; cannot generate">Missing core</span>';
+      const cool = (a.enabled && a.video_cooldown_left > 0)
+                  ? ` <span class="badge warn" title="Video auto-cooldown until ${fmtTime(a.video_cooldown_until)} (skipped for video; image/chat unaffected)\nReason: ${esc(a.video_cooldown_reason || '')}">Cooldown ${fmtCooldownLeft(a.video_cooldown_left)}</span>`
+                  : '';
       return `<tr>
         <td><b>${esc(a.label)}</b><div class="mono ellip proxy-summary" title="${esc(accountRoute(a))}">${esc(accountRoute(a))}</div>${proxyStatus(a)}</td>
         <td class="mono">${esc(a.id)}</td>
-        <td>${badge}${miss}</td>
+        <td>${badge}${cool}${miss}</td>
         <td>${expiryBadge(a)}</td>
         <td>${quotaBadge(a)}</td>
         <td>${a.enabled ? '<span class="badge ok">On</span>' : '<span class="badge mute">Off</span>'}</td>
@@ -2074,7 +2100,7 @@ async function loadPool(){
           <button class="ghost mini" onclick="openProxy('${a.id}')">Proxy</button>
           <button class="ghost mini" onclick="toggleAcc('${a.id}', ${!a.enabled})">${a.enabled ? 'Disable' : 'Enable'}</button>
           <button class="ghost mini" onclick="renameAcc('${a.id}','${esc(a.label)}')">Rename</button>
-          <button class="ghost mini" onclick="updateCookies('${a.id}')">Update cookies</button>
+          <button class="ghost mini" onclick="updateCookies('${a.id}')">Update cookies</button>${a.video_cooldown_left > 0 ? `<button class="ghost mini" onclick="clearCooldown('${a.id}')">Clear cooldown</button>` : ''}
           <button class="ghost mini" onclick="openLogin('${a.id}')">Login to update</button>
           <button class="danger mini" onclick="delAcc('${a.id}','${esc(a.label)}')">Delete</button>
         </div></td>
@@ -2084,6 +2110,16 @@ async function loadPool(){
     $('poolBody').innerHTML = authOK === false
       ? '<tr><td colspan="10" class="empty">🔑 Enter the API Key in the top-right corner and click \"Save\" first</td></tr>'
       : `<tr><td colspan="10" class="empty">Failed to load: ${esc(e.message)}</td></tr>`;
+  }
+}
+
+async function clearCooldown(aid){
+  try{
+    await api(`/admin/accounts/${aid}/clear-cooldown`, {method:'POST'});
+    toast('Video cooldown cleared for this account', 'ok');
+    loadPool();
+  }catch(e){
+    toast('Failed to clear cooldown: ' + e.message, 'bad');
   }
 }
 

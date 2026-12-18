@@ -249,6 +249,10 @@ class MuseServiceBusyError(MuseGenerationError):
     """
 
 
+class MuseQuotaExhaustedError(MuseGenerationError):
+    """This account's rolling 24h video/media quota is exhausted; cool it down and fail over."""
+
+
 class RefImageSafetyError(MuseGenerationError):
     """A reference image source is forbidden by the configured input policy."""
 
@@ -1585,6 +1589,7 @@ class MuseEngine:
         tried_covers = set()
         last_txt, txt_stable = "", 0
         refusal_last, refusal_stable = "", 0
+        quota_last, quota_stable = "", 0
         option_clicks = 0
         option_txt, option_stable = "", 0
         option_retry_at = 0.0
@@ -1729,7 +1734,7 @@ class MuseEngine:
                     raise MuseGenerationError("Prompt was not sent (%s still in the input box); stopping the wait and retrying with another account" % unsent)
 
             if re.search(r"out of credits|token limit", tail, re.I):
-                raise MuseGenerationError("Account quota exhausted")
+                raise MuseQuotaExhaustedError("Account quota exhausted")
             # A Stop button is also shown for messages never acknowledged by the gateway.
             if elapsed > 30.0 and cur_cnt == base_agent_cnt and re.search(
                     r"Still sending|Delivery not confirmed", tail, re.I):
@@ -1742,7 +1747,8 @@ class MuseEngine:
             # unanswered, no attachment ever arrives. Video tasks auto-click the
             # built-in channel option and keep waiting for the real video.
             if (expect == "video" and option_clicks < 3 and cur_cnt > base_agent_cnt
-                    and cur_txt and not has_stop and len(atts) <= base_att_cnt):
+                    and cur_txt and not has_stop and len(atts) <= base_att_cnt
+                    and not self._media_quota_exhausted(cur_txt)):
                 if cur_txt == option_txt:
                     option_stable += 1
                 else:
@@ -1773,6 +1779,19 @@ class MuseEngine:
                 refusal_last, refusal_stable = "", 0
 
             if cur_cnt > base_agent_cnt and cur_txt and not has_stop and len(atts) <= base_att_cnt:
+                # Fast-fail when Muse explicitly says this account's rolling quota is exhausted
+                # (including "auto-generates after the quota recovers", which would otherwise stall 600s).
+                if self._media_quota_exhausted(cur_txt):
+                    if cur_txt == quota_last:
+                        quota_stable += 1
+                    else:
+                        quota_last, quota_stable = cur_txt, 0
+                    if quota_stable >= 3 and elapsed > 5.0:
+                        clean = self._clean_model_text(cur_txt)
+                        raise MuseQuotaExhaustedError(f"Account video/media quota exhausted: {clean}")
+                else:
+                    quota_last, quota_stable = "", 0
+
                 # Media-status text can precede a real attachment; do not fail on it.
                 is_media_report = self._media_status_pending(cur_txt)
                 if not is_media_report:
@@ -1782,6 +1801,8 @@ class MuseEngine:
                         last_txt, txt_stable = cur_txt, 0
                     if txt_stable >= 15 and elapsed > 8.0:
                         clean = self._clean_model_text(cur_txt)
+                        if self._media_quota_exhausted(cur_txt):
+                            raise MuseQuotaExhaustedError(f"Account video/media quota exhausted: {clean}")
                         if self._media_service_busy(cur_txt):
                             raise MuseServiceBusyError(
                                 f"Muse media service temporarily unavailable (upstream overload/503); no media generated this time: {clean}")
@@ -1791,6 +1812,7 @@ class MuseEngine:
                     txt_stable = 0
             else:
                 txt_stable = 0
+                quota_last, quota_stable = "", 0
 
             # Muse accepted the click but never created a thread. Requiring a completed
             # Stop-button lifecycle, an idle page, no messages/attachments and /thread/new
@@ -1881,9 +1903,28 @@ class MuseEngine:
         clean = re.sub(r"\s+", " ", text or "").strip()
         return clean[:limit]
 
-    @staticmethod
-    def _media_status_pending(text: str) -> bool:
+    # Rolling-24h / daily video quota exhaustion, in the assistant's own words.
+    # "Recovered" alone is deliberately NOT a match: a quota that has recovered
+    # means generation resumed, not that it is exhausted.
+    _QUOTA_EXHAUSTED_RE = re.compile(
+        r"(?:rolling\s*24[\s-]*h(?:our)?|daily|24[\s-]*h(?:our)?)\s*(?:video\s*)?(?:quota|limit|allowance|credits?)\s*(?:is\s*)?(?:exhausted|reached|used\s*up|exceeded|depleted)|"
+        r"(?:video\s+)?quota[^.\n]{0,40}(?:exhausted|used\s*up|depleted|reached\s+(?:its\s+)?limit)|"
+        r"quota\s*(?:is\s*)?(?:exhausted|exceeded|reached|depleted|used\s*up)|"
+        r"quota\s+recovers?\b|"
+        r"(?:auto-?generat\w*|auto-?deliver\w*|auto-?retry\w*).{0,40}after.{0,20}quota|"
+        r"out\s*of\s*(?:credits?|quota)|\blimit\s*reached\b",
+        re.I)
+
+    @classmethod
+    def _media_quota_exhausted(cls, text: str) -> bool:
+        clean = cls._clean_model_text(text, limit=2000)
+        return bool(clean and cls._QUOTA_EXHAUSTED_RE.search(clean))
+
+    @classmethod
+    def _media_status_pending(cls, text: str) -> bool:
         """A success claim can precede an attachment; it is never delivery proof."""
+        if cls._media_quota_exhausted(text):
+            return False
         if re.search(
                 r"\b(?:not|never|hasn['’]t|wasn['’]t|isn['’]t)\s+(?:(?:be|been|successfully)\s+){0,3}"
                 r"(?:generated|created|completed|ready)|"
