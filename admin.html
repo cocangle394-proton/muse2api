@@ -242,7 +242,7 @@
       <span class="live" id="live"><span class="led"></span>Auto refresh</span>
       <span class="keybox" id="keyBox">
         <span class="lbl" id="keyLbl">API Key</span>
-        <input id="key" type="password" placeholder="Paste the key starting with m2a_" autocomplete="off">
+        <input id="key" type="password" placeholder="Paste API Key" autocomplete="off">
         <button class="ghost mini" onclick="saveKey()">Save</button>
       </span>
       <select id="langSel" class="langsel" data-no-i18n onchange="setLang(this.value)" title="Language">
@@ -317,8 +317,8 @@
       <b>Enter your API Key first so the page can load data</b><br>
       <span style="color:var(--muted)">
         The API Key is this service's own "access password", which stops others from using your Muse account quota for free.
-        It <b style="color:var(--text)">is not</b> your Muse account password; it is a random string generated automatically at deployment (starting with <code>m2a_</code>).<br>
-        Paste it into the input box in the top-right corner and click "Save" — the browser will remember it, so you won't need to enter it again.
+        It <b style="color:var(--text)">is not</b> your Muse account password; it is a random string generated automatically at deployment.<br>
+        Paste to verify and use the key on this page. Click "Save" or press Enter to remember it in this browser.
       </span>
     </div>
   </div>
@@ -1042,7 +1042,7 @@ const I18N_EN = {
   "Accounts": "Accounts",
   "Browser": "Browser",
   "Auto refresh": "Auto refresh",
-  "Paste the key starting with m2a_": "Paste the key starting with m2a_",
+  "Paste API Key": "Paste API Key",
   "Save": "Save",
   "A new muse2api version has been released in the official repository!": "A new muse2api version has been released in the official repository!",
   "New version": "New version",
@@ -1229,6 +1229,11 @@ const I18N_EN = {
   "A Shiba Inu wearing a space helmet, cyberpunk style, neon background": "A Shiba Inu wearing a space helmet, cyberpunk style, neon background",
   "An orange kitten slowly walking on the grass on a sunny day": "An orange kitten slowly walking on the grass on a sunny day",
   "✓ Logged in": "✓ Logged in",
+  "Invalid API Key": "Invalid API Key",
+  "Verified for this page. Click Save to remember the key.": "Verified for this page. Click Save to remember the key.",
+  "Invalid key. Check the pasted value.": "Invalid key. Check the pasted value.",
+  "Unable to verify the key. Please try again.": "Unable to verify the key. Please try again.",
+  "Signed in for this page. Your browser could not save the key.": "Signed in for this page. Your browser could not save the key.",
   "API Key required": "API Key required",
   "API Key cleared": "API Key cleared",
   "API Key saved in this browser; it will be used automatically next time": "API Key saved in this browser; it will be used automatically next time",
@@ -1430,7 +1435,7 @@ const I18N_EN = {
 const I18N_EN_HTML = {
   "extension-upgrade-notice": "<b>Important: manually upgrade the extension to 1.0.3</b><br>Updating the service does not update unpacked extensions. Replace files in the original folder and click Reload at <code>chrome://extensions</code> or <code>edge://extensions</code>, separately for each browser profile.<br><a href=\"/admin/extension\">Download extension 1.0.3</a>; upgrade the userscript to 1.1.2.",
   "repo-status-desc": "Comparing your local version with the latest version in the official GitHub repository… (online upgrades keep your <code>.env</code> keys and the <code>data/</code> Account Pool and media data)",
-  "auth-banner": "\n      <b>Enter your API Key first so the page can load data</b><br>\n      <span style=\"color:var(--muted)\">\n        The API Key is this service's own \"access password\". It stops other people from using your Muse account quota.\n        It is <b style=\"color:var(--text)\">not</b> your Muse password. It is a random string generated at deploy time (it starts with <code>m2a_</code>).<br>\n        Paste it into the box at the top right and click \"Save\". Your browser remembers it, so you won't need to enter it again.\n      </span>\n    ",
+  "auth-banner": "\n      <b>Enter your API Key first so the page can load data</b><br>\n      <span style=\"color:var(--muted)\">\n        The API Key is this service's own \"access password\". It stops other people from using your Muse account quota.\n        It is <b style=\"color:var(--text)\">not</b> your Muse password. It is a random string generated at deploy time.<br>\n        Paste to verify and use the key on this page. Click Save or press Enter to remember it in this browser.\n      </span>\n    ",
   "model-names-hint": "\n        Model names: <code>muse-spark</code> (chat/code), <code>muse-image</code> (images), <code>muse-video</code> (videos).\n        See the \"Integration Docs\" tab for full examples.\n      ",
   "add-account-hint": "\n        Copy the <b>muse.ai</b> cookie string from your browser and paste it here. Required cookies:\n        <code>hatch_sess</code>. <code>hatch_vml</code> is an optional workspace token and does not block import.\n        For batch import, put one account per line in the format <code>label | cookie string</code> (label is optional).\n      ",
   "keepalive-hint": "The system runs <b>a silent dual-layer background keep-alive every 15 minutes (48h VM lease + One-Tap 30d/90d auto session renewal)</b> and <b>fair multi-account rotation (LRU)</b>. \"Test\" actually opens muse.ai to verify the session. Accounts expiring within 12 hours are renewed on every rotation.",
@@ -1648,15 +1653,53 @@ function setAuth(ok){
   $('authBanner').classList.toggle('show', !ok);
   $('keyBox').classList.toggle('ok', ok);
   $('keyBox').classList.toggle('miss', !ok);
-  $('keyLbl').textContent = ok ? '✓ Logged in' : 'API Key required';
+  $('keyLbl').textContent = ok ? '✓ Logged in' : KEY ? 'Invalid API Key' : 'API Key required';
 }
 
-function saveKey(){
-  KEY = $('key').value.trim();
-  localStorage.setItem(KEY_STORE, KEY);
-  if (!KEY){ setAuth(false); toast('API Key cleared', 'warn'); return; }
-  toast('API Key saved in this browser; it will be used automatically next time', 'ok');
-  authOK = null;                 // Force re-check
+let keyAttempt = 0;
+$('key').addEventListener('input', event => {
+  ++keyAttempt; // Ignore pending validation if the user edits the field.
+  if (event.inputType === 'insertFromPaste' && event.target.value.trim()) saveKey(false);
+});
+$('key').addEventListener('keydown', event => {
+  if (event.key === 'Enter' && !event.isComposing) saveKey();
+});
+
+async function saveKey(remember = true){
+  const candidate = $('key').value.trim();
+  const attempt = ++keyAttempt;
+  if (!candidate){
+    KEY = '';
+    localStorage.removeItem(KEY_STORE);
+    authOK = null;
+    setAuth(false);
+    toast('API Key cleared', 'warn');
+    return;
+  }
+  // Validate before replacing a working key or writing to browser storage.
+  try {
+    const r = await fetch('/admin/status', {headers:{Authorization:'Bearer ' + candidate}});
+    if (attempt !== keyAttempt) return;
+    if (r.status === 401){
+      $('key').value = KEY;
+      return toast('Invalid key. Check the pasted value.', 'bad');
+    }
+    if (!r.ok || typeof (await r.json()).browser_running !== 'boolean') throw new Error();
+  } catch (e) {
+    if (attempt === keyAttempt) toast('Unable to verify the key. Please try again.', 'warn');
+    return;
+  }
+  if (attempt !== keyAttempt) return;
+  KEY = candidate;
+  setAuth(true);
+  if (remember){
+    try {
+      localStorage.setItem(KEY_STORE, KEY);
+      toast('API Key saved in this browser; it will be used automatically next time', 'ok');
+    } catch (e) { toast('Signed in for this page. Your browser could not save the key.', 'warn'); }
+  } else {
+    toast('Verified for this page. Click Save to remember the key.', 'ok');
+  }
   refreshAll();
 }
 
@@ -1724,15 +1767,20 @@ function toast(msg, kind){
 async function api(path, opts){
   opts = opts || {};
   opts.headers = Object.assign({'Content-Type':'application/json'}, opts.headers || {});
-  if (KEY) opts.headers['Authorization'] = 'Bearer ' + KEY;
+  const requestKey = KEY;
+  const checksAuth = ['/admin/status', '/admin/accounts', '/admin/apikey'].includes(path);
+  if (requestKey) opts.headers['Authorization'] = 'Bearer ' + requestKey;
   const r = await fetch(path, opts);
   const txt = await r.text();
   let data; try { data = JSON.parse(txt); } catch(e){ data = null; }
+  // Public update checks, proxy errors and responses for previous keys cannot prove login.
+  if (checksAuth && requestKey === KEY){
+    if (r.status === 401) setAuth(false);
+    else if (r.ok && data) setAuth(true);
+  }
   if (r.status === 401){
-    setAuth(false);
     throw new Error('API Key is missing or incorrect');
   }
-  setAuth(true);
   if (!r.ok) {
     let msg = '';
     if (data) {
@@ -1889,6 +1937,7 @@ async function rotateKey(){
   try{
     const d = await api('/admin/apikey/rotate', {method:'POST'});
     realKey = d.api_key;
+    ++keyAttempt;
     KEY = d.api_key;
     localStorage.setItem(KEY_STORE, KEY);
     $('key').value = KEY;
