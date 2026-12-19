@@ -637,6 +637,17 @@ class MuseEngine:
                 self._apply_cookies(page, cookies, expires)
                 page.send("Page.navigate",
                           {"url": "https://muse.ai/thread/new"})
+                # Desktop viewport, not the browser's tall 1440x2400
+                # generation window: otherwise DevTools shows the chat
+                # squeezed into a small portrait frame. Best effort —
+                # a failure here must never block opening the tab.
+                try:
+                    page.send("Emulation.setDeviceMetricsOverride", {
+                        "width": 1920, "height": 1080,
+                        "deviceScaleFactor": 1, "mobile": False,
+                    })
+                except Exception:
+                    pass
                 rec["ready"] = self._wait_ws_ready(page, timeout=wait_timeout)
             except Exception:
                 self._dispose_manual_tab(rec)

@@ -50,6 +50,8 @@ class Page:
     def send(self, method, params=None):
         if method == "Page.navigate":
             self.navigated.append(params["url"])
+        if method == "Emulation.setDeviceMetricsOverride":
+            self.metrics = params
         return {}
 
     def js(self, _script):
@@ -72,6 +74,10 @@ with tempfile.TemporaryDirectory(prefix="muse-manual-chat-fixture-") as home:
         first = e.open_manual_chat(COOKIES, account_id="acc-1")
         assert first["target_id"] == "target-ctx-1", first
         assert first["ready"] is True and first["reused"] is False, first
+        # Manual tab gets a desktop viewport, not the tall generation window.
+        assert e._manual_tabs["acc-1"]["page"].metrics == {
+            "width": 1920, "height": 1080,
+            "deviceScaleFactor": 1, "mobile": False}
         # The manual tab must not become the generation page.
         assert e.page is None and e.current_context_id is None
         assert len(e._manual_tabs) == 1
