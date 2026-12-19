@@ -14,6 +14,10 @@ Admin (account-pool management UI at GET /):
   PATCH  /admin/accounts/{id}       (edit label, enable/disable)
   DELETE /admin/accounts/{id}
   POST   /admin/accounts/{id}/test  (actually opens muse.ai to verify the session is valid)
+  POST   /admin/accounts/{id}/open-chat  (open a manual muse.ai tab for this account; returns a DevTools inspector URL)
+  GET    /admin/accounts/{id}/open-chat  (status of that account's manual tab)
+  POST   /admin/accounts/{id}/close-chat  (close the manual tab; generation is unaffected)
+  GET    /admin/manual-chats  (list open manual chat tabs)
   POST   /admin/accounts/{id}/relogin
   POST   /admin/accounts/{id}/login  (log in with email + password and refresh the cookies)
   POST   /admin/backup  (manual backup: upload the current data to B2 as a new bundle)
@@ -3202,6 +3206,74 @@ async def test_account(aid: str, _=Depends(auth)):
 @app.post("/admin/accounts/{aid}/relogin")
 async def relogin_account(aid: str, _=Depends(auth)):
     return await test_account(aid, _)
+
+
+# ------------------------- Manual chat tab -------------------------
+# "Open chat" in the admin UI opens a muse.ai tab for one account in
+# its own isolated browser context (see engine.open_manual_chat) and
+# returns a DevTools inspector URL for it. The tab is NOT the
+# generation page: generation keeps running in its own contexts, and
+# closing the manual tab (POST .../close-chat) disposes only that
+# context. Closing the inspector tab in the browser alone does NOT
+# close the server tab — the admin's "Close chat" button does.
+def _manual_chat_urls(request: Request, target_id: str) -> dict:
+    host = request.url.hostname or "127.0.0.1"
+    cdp = CFG.cdp_port
+    return {
+        "inspector_url": (f"http://{host}:{cdp}/devtools/inspector.html"
+                          f"?ws={host}:{cdp}/devtools/page/{target_id}"),
+        "devtools_url": ("https://chrome-devtools-frontend.appspot.com/"
+                         "serve_rev/@320e043c27115e490236803d38a3bac84239eff5"
+                         f"/inspector.html?ws={host}:{cdp}/devtools/page/{target_id}"),
+    }
+
+
+@app.post("/admin/accounts/{aid}/open-chat")
+async def open_account_chat(aid: str, request: Request, _=Depends(auth)):
+    """Open a manual muse.ai chat tab for this account. Returns the
+    DevTools inspector URL to open in the browser. Reuses the
+    account's already-open tab instead of opening a second one."""
+    def _open():
+        # The account lease is held only while the tab is created;
+        # once open, the account is free for generation again.
+        with _account_operation(aid) as acc:
+            if not acc.get("cookies"):
+                raise HTTPException(400, "This account has no cookies")
+            proxy = _account_proxy(acc)
+            return engine.open_manual_chat(acc["cookies"],
+                                           acc.get("cookies_exp"),
+                                           account_id=aid, proxy=proxy)
+    try:
+        res = await asyncio.to_thread(_open)
+    except HTTPException:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(500, f"Could not open the chat tab: {exc}") from exc
+    return {**res, **_manual_chat_urls(request, res["target_id"]),
+            "note": ("Closing the inspector tab in your browser does not "
+                     "close the server tab — use Close chat in the admin UI.")}
+
+
+@app.get("/admin/accounts/{aid}/open-chat")
+def get_account_chat(aid: str, request: Request, _=Depends(auth)):
+    rec = engine.get_manual_chat(aid)
+    if not rec:
+        return {"open": False, "account_id": aid}
+    return {"open": True, **rec, **_manual_chat_urls(request, rec["target_id"])}
+
+
+@app.post("/admin/accounts/{aid}/close-chat")
+async def close_account_chat(aid: str, _=Depends(auth)):
+    closed = await asyncio.to_thread(engine.close_manual_chat, aid)
+    return {"ok": True, "closed": closed, "account_id": aid}
+
+
+@app.get("/admin/manual-chats")
+def list_manual_chats(request: Request, _=Depends(auth)):
+    out = []
+    for rec in engine.list_manual_chats():
+        out.append({**rec, **_manual_chat_urls(request, rec["target_id"])})
+    return {"chats": out}
 
 
 @app.post("/admin/accounts/{aid}/cookies")

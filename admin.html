@@ -447,7 +447,7 @@
           <button class="secondary" id="btnPushB2" onclick="pushToB2()" style="font-size:12px;padding:6px 14px">↑ Push to B2</button>
         </div>
       </div>
-      <div class="hint" data-i18n="keepalive-hint">The system has enabled <b>silent dual-layer keep-alive every 15 minutes in the background (48h VM lease + One-Tap 30d/90d auto session renewal)</b> and <b>fair multi-account rotation (LRU)</b>; "Test" really opens muse.ai to verify the session. Accounts expiring within 12 hours are renewed on every rotation.</div>
+      <div class="hint" data-i18n="keepalive-hint">The system has enabled <b>silent dual-layer keep-alive every 15 minutes in the background (48h VM lease + One-Tap 30d/90d auto session renewal)</b> and <b>fair multi-account rotation (LRU)</b>; "Test" really opens muse.ai to verify the session. Accounts expiring within 12 hours are renewed on every rotation. "Open chat" opens a separate muse.ai tab for that account only — close it with "Close chat" when done (closing the DevTools tab alone does not close it); generation is not affected.</div>
       <div class="tblwrap"><table>
         <thead><tr>
           <th>Label</th><th>Account ID</th><th>Status</th><th>Expires</th><th>Quota</th><th data-i18n="col-enabled">Enable</th><th>Cookie</th>
@@ -798,6 +798,9 @@ t = requests.post(<span class="s">"BASE/v1/videos"</span>, json={<span class="s"
           <tr><td class="mono">PATCH</td><td class="mono">/admin/accounts/{id}</td><td>Rename / enable or disable</td></tr>
           <tr><td class="mono">DELETE</td><td class="mono">/admin/accounts/{id}</td><td>Delete account</td></tr>
           <tr><td class="mono">POST</td><td class="mono">/admin/accounts/{id}/test</td><td>Verify the session for real (also refreshes quota)</td></tr>
+          <tr><td class="mono">POST</td><td class="mono">/admin/accounts/{id}/open-chat</td><td>Open a manual muse.ai chat tab for this account (isolated tab; closing it does not affect generation)</td></tr>
+          <tr><td class="mono">POST</td><td class="mono">/admin/accounts/{id}/close-chat</td><td>Close this account's manual chat tab</td></tr>
+          <tr><td class="mono">GET</td><td class="mono">/admin/manual-chats</td><td>List open manual chat tabs</td></tr>
           <tr><td class="mono">POST</td><td class="mono">/admin/accounts/{id}/quota</td><td>Read this account's remaining quota live</td></tr>
           <tr><td class="mono">POST</td><td class="mono">/admin/accounts/{id}/cookies</td><td>Update this account's cookies</td></tr>
           <tr><td class="mono">POST</td><td class="mono">/admin/accounts/{id}/login</td><td>Log in with email (OTP verification code, password only if asked) and refresh this account's cookies</td></tr>
@@ -2029,6 +2032,18 @@ function expiryBadge(a){
 
 /* ================= Account Pool ================= */
 let accounts = [];
+/* Manual chat tabs opened from here, by account id. Closing the
+   DevTools inspector tab in the browser does NOT close the server
+   tab — only "Close chat" below does, so this map is the source of
+   truth for which button ("Open chat" / "Close chat") each row shows. */
+let manualChats = {};
+async function refreshManualChats(){
+  try{
+    const d = await api('/admin/manual-chats');
+    manualChats = {};
+    for (const c of (d.chats || [])) manualChats[c.account_id] = c;
+  }catch(e){ /* old server without the endpoint: keep the local map */ }
+}
 
 function proxyStatus(account){
   if (!account.proxy) return '';
@@ -2086,6 +2101,7 @@ async function clearDefaultProxy(){
 
 async function loadPool(){
   await loadDefaultProxy();
+  await refreshManualChats();
   try{
     const d = await api('/admin/accounts');
     accounts = d.accounts || [];
@@ -2144,6 +2160,9 @@ async function loadPool(){
         <td class="mono ellip" title="${esc(a.note||'')}">${esc(a.note || '—')}</td>
         <td><div class="acts">
           <button class="ghost mini" onclick="testAcc('${a.id}')">Test</button>
+          ${manualChats[a.id]
+            ? `<button class="ghost mini" onclick="closeChat('${a.id}', this)">Close chat</button>`
+            : `<button class="ghost mini" onclick="openChat('${a.id}', this)" title="Open a muse.ai chat tab for this account in its own isolated tab; closing it does not affect generation">Open chat</button>`}
           <button class="ghost mini" onclick="keepaliveOne('${a.id}')" title="Silently refresh the session token and expiry">Keep alive</button>
           <button class="ghost mini" onclick="queryQuota('${a.id}', this)">Quota</button>
           <button class="ghost mini" onclick="openProxy('${a.id}')">Proxy</button>
@@ -2197,6 +2216,38 @@ async function testAcc(id){
     toast((r.ok ? '✓ ' : '✗ ') + r.message + quotaStatus, r.ok && !r.quota_error ? 'ok' : 'warn');
     loadPool();
   }catch(e){ toast('Test failed: ' + e.message, 'bad'); }
+}
+
+async function openChat(id, btn){
+  if (btn){ btn.disabled = true; btn.textContent = 'Opening…'; }
+  toast('Opening a muse.ai chat tab for this account…');
+  try{
+    const r = await api(`/admin/accounts/${id}/open-chat`, {method:'POST'});
+    manualChats[id] = r;
+    window.open(r.inspector_url, '_blank');
+    toast(r.reused ? 'Chat tab already open — reopened its DevTools view'
+                   : (r.ready ? 'Chat tab opened — chat in the new tab, then click Close chat here when done'
+                              : 'Chat tab opened, but muse.ai did not reach the chat input yet — check the new tab; it may need a fresh login'),
+          r.ready || r.reused ? 'ok' : 'warn');
+    loadPool();
+  }catch(e){
+    toast('Could not open the chat tab: ' + e.message, 'bad');
+    if (btn){ btn.disabled = false; btn.textContent = 'Open chat'; }
+  }
+}
+
+async function closeChat(id, btn){
+  if (btn){ btn.disabled = true; btn.textContent = 'Closing…'; }
+  try{
+    const r = await api(`/admin/accounts/${id}/close-chat`, {method:'POST'});
+    delete manualChats[id];
+    toast(r.closed ? 'Chat tab closed — generation was not affected'
+                   : 'Chat tab was already closed', 'ok');
+    loadPool();
+  }catch(e){
+    toast('Could not close the chat tab: ' + e.message, 'bad');
+    if (btn){ btn.disabled = false; btn.textContent = 'Close chat'; }
+  }
 }
 
 let proxyAccountId = null;

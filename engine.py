@@ -335,6 +335,11 @@ class MuseEngine:
         self._download_dirs: set[str] = set()
         self.proxy_resolver = None
         self._last_http_renew: dict[str, float] = {}
+        # Manual chat tabs opened from the admin UI, one per account.
+        # Kept apart from the thread-local generation page on purpose:
+        # generation never closes them and they never close generation.
+        self._manual_tabs: dict[str, dict] = {}
+        self._manual_lock = threading.Lock()
         self._log = None
         os.makedirs(cfg.profile_dir, exist_ok=True)
 
@@ -529,6 +534,160 @@ class MuseEngine:
             with self._contexts_lock:
                 self._download_dirs.discard(directory)
             local.download_dir = None
+
+    # ---------------- Manual chat tab ----------------
+    # A Boss-opened muse.ai tab for one account, from the admin UI's
+    # "Open chat" button. It lives in its own isolated BrowserContext
+    # (same mechanism as generation pages), is tracked separately from
+    # the thread-local generation page, and closing it disposes only
+    # that context. Generation never touches it and it never touches
+    # generation. Cookies rotated inside the manual tab are NOT
+    # harvested back into the account pool, so the stored account is
+    # exactly as it was when the tab opened; closing the tab discards
+    # whatever the manual session rotated.
+    def _manual_tab_alive(self, rec: dict) -> bool:
+        try:
+            targets = http_json(
+                f"http://127.0.0.1:{self.cfg.cdp_port}/json/list", timeout=2)
+            return any(isinstance(t, dict) and t.get("id") == rec["target_id"]
+                       for t in targets)
+        except Exception:
+            # No HTTP list available (e.g. in tests with a stubbed
+            # browser): assume the recorded tab is still there.
+            return True
+
+    def _dispose_manual_tab(self, rec: dict) -> None:
+        page = rec.get("page")
+        if page:
+            try:
+                page.close()
+            except Exception:
+                pass
+        ctx_id = rec.get("browser_context_id")
+        if ctx_id and self.browser:
+            try:
+                self.browser.send("Target.disposeBrowserContext",
+                                  {"browserContextId": ctx_id})
+            except Exception:
+                pass
+            with self._contexts_lock:
+                self._active_contexts.discard(ctx_id)
+        relay = rec.get("proxy_relay")
+        if relay:
+            try:
+                relay.close()
+            except Exception:
+                pass
+            with self._contexts_lock:
+                self._proxy_relays.discard(relay)
+        directory = rec.get("download_dir")
+        if directory:
+            shutil.rmtree(directory, ignore_errors=True)
+            with self._contexts_lock:
+                self._download_dirs.discard(directory)
+
+    def open_manual_chat(self, cookies: dict, expires: dict | None = None,
+                         account_id: str | None = None,
+                         proxy: dict | None = None,
+                         wait_timeout: float = 60.0) -> dict:
+        """Open a muse.ai chat tab for one account and return its CDP
+        target id. Reuses the account's already-open tab instead of
+        opening a second one. Does NOT touch the generation page."""
+        if not account_id:
+            raise MuseGenerationError("Manual chat needs an account id")
+        if not cookies:
+            raise MuseGenerationError("This account has no cookies")
+        with self._manual_lock:
+            existing = self._manual_tabs.get(account_id)
+            if existing:
+                if self._manual_tab_alive(existing):
+                    return {"account_id": account_id,
+                            "target_id": existing["target_id"],
+                            "ready": existing.get("ready", False),
+                            "reused": True,
+                            "url": "https://muse.ai/thread/new"}
+                self._dispose_manual_tab(existing)
+                del self._manual_tabs[account_id]
+            self.start()
+            page = self._open_page(proxy=proxy) if proxy else self._open_page()
+            # _open_page stores the page / context / relay in this
+            # thread's locals for generation. Take the handles over
+            # here, exactly like LoginSession does, so a later
+            # generation task on this thread cannot reuse or close
+            # this manual tab.
+            local = self._ensure_local()
+            ctx_id = self.current_context_id
+            relay = getattr(local, "proxy_relay", None)
+            directory = getattr(local, "download_dir", None)
+            target_id = (getattr(page, "ws_url", "") or "").rsplit("/", 1)[-1]
+            self.page = None
+            self.current_context_id = None
+            self.current_acc_id = None
+            local.proxy_relay = None
+            local.download_dir = None
+            local.proxy_config = None
+            rec = {"account_id": account_id, "target_id": target_id,
+                   "browser_context_id": ctx_id, "page": page,
+                   "proxy_relay": relay, "download_dir": directory,
+                   "created_at": int(time.time()), "ready": False}
+            try:
+                if not target_id:
+                    raise MuseGenerationError(
+                        "Chromium did not return a manual chat tab id")
+                self._apply_cookies(page, cookies, expires)
+                page.send("Page.navigate",
+                          {"url": "https://muse.ai/thread/new"})
+                rec["ready"] = self._wait_ws_ready(page, timeout=wait_timeout)
+            except Exception:
+                self._dispose_manual_tab(rec)
+                raise
+            self._manual_tabs[account_id] = rec
+            return {"account_id": account_id, "target_id": target_id,
+                    "ready": rec["ready"], "reused": False,
+                    "url": "https://muse.ai/thread/new"}
+
+    def close_manual_chat(self, account_id: str | None = None,
+                          target_id: str | None = None) -> bool:
+        """Close one manual chat tab and dispose only its context.
+        Returns True when a tab was actually closed."""
+        if not account_id and not target_id:
+            return False
+        with self._manual_lock:
+            key = None
+            if account_id and account_id in self._manual_tabs:
+                key = account_id
+            elif target_id:
+                for aid, rec in self._manual_tabs.items():
+                    if rec["target_id"] == target_id:
+                        key = aid
+                        break
+            if key is None:
+                return False
+            self._dispose_manual_tab(self._manual_tabs.pop(key))
+            return True
+
+    def get_manual_chat(self, account_id: str) -> dict | None:
+        with self._manual_lock:
+            rec = self._manual_tabs.get(account_id)
+            if not rec:
+                return None
+            if not self._manual_tab_alive(rec):
+                self._dispose_manual_tab(rec)
+                del self._manual_tabs[account_id]
+                return None
+            return {"account_id": account_id,
+                    "target_id": rec["target_id"],
+                    "ready": rec.get("ready", False),
+                    "created_at": rec["created_at"],
+                    "url": "https://muse.ai/thread/new"}
+
+    def list_manual_chats(self) -> list[dict]:
+        out = []
+        for aid in list(self._manual_tabs):
+            rec = self.get_manual_chat(aid)
+            if rec:
+                out.append(rec)
+        return out
 
     def _open_page(self, proxy: dict | None = None):
         """Create an isolated account context; never fall back to shared cookies."""

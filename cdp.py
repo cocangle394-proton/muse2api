@@ -16,6 +16,7 @@ class CDPError(RuntimeError):
 
 class CDP:
     def __init__(self, ws_url: str, timeout: float = 90.0, max_size: int = 256 << 20):
+        self.ws_url = ws_url
         self.ws = websocket.create_connection(ws_url, timeout=timeout, max_size=max_size)
         self.timeout = timeout
         self._id = 0
