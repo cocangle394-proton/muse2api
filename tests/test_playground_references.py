@@ -130,15 +130,15 @@ def main():
                   'id="chatRes"', 'id="chatLog"', 'Chat test',
                   'POST /v1/chat/completions', 'Auto (rotate)',
                   'function runChat', 'function clearChat',
-                  'function refreshChatAccounts',
-                  'function chatAccountLabel',
+                  'function refreshPlaygroundAccounts',
+                  'function accountLabel',
                   'body.account_id = accountId',
                   "res.headers.get('x-muse-account')",
                   'if (opts.returnHeaders) return {data, headers: r.headers};',
                   '.chat-log{', '.chat-msg.user{', '.chat-msg.assistant{'):
         expect(token in html, f"chat card missing {token!r}")
-    expect('refreshChatAccounts();' in html,
-           "chat account dropdown must refresh when the pool loads")
+    expect('refreshPlaygroundAccounts();' in html,
+           "playground account dropdowns must refresh when the pool loads")
     chat_fn = re.search(r"async function runChat\(\)\{(.*?)\n\}\nfunction clearChat",
                         html, re.S)
     expect(chat_fn is not None, "runChat() not found")
@@ -148,6 +148,15 @@ def main():
            "runChat must keep the conversation history")
     expect("messages: chatHistory" in chat_fn.group(1),
            "runChat must send the full history")
+
+    # --- 10) Image + video cards: account picker + serving account ---
+    for token in ('id="imgAccount"', 'id="vidAccount"',
+                  'const imgAcc = $(\'imgAccount\').value;',
+                  'const vidAcc = $(\'vidAccount\').value;',
+                  'if (imgAcc) body.account_id = imgAcc;',
+                  'if (vidAcc) body.account_id = vidAcc;',
+                  'accountLabel(r.account)', 'accountLabel(s.account)'):
+        expect(token in html, f"media card missing {token!r}")
 
     print(f"test_playground_references: {checks} checks passed")
 

@@ -13,6 +13,10 @@ OpenAI-compatible:
   POST /v1/videos  +  GET /v1/videos/{task_id}
   GET  /v1/models
   GET  /v1/media/{name}
+  Chat, image and video requests accept an optional `account_id` in
+  the body to pin one account (its id or its label from the admin
+  Account Pool, e.g. "acc1"); omit it to rotate accounts as before.
+  A pinned account that fails does not fail over to another account.
 
 Admin (account-pool management UI at GET /):
   GET    /admin/status
@@ -1014,6 +1018,7 @@ class ImageRequest(BaseModel):
     aspect_ratio: str | None = None
     response_format: str = "url"      # url | b64_json
     timeout: int | None = Field(default=None, ge=1, le=600)
+    account_id: str | None = None   # Pin one account (id or label from the admin Account Pool); omit to rotate as before
     extra: str | None = None
     image: Any = None
     images: list | None = None
@@ -1034,6 +1039,7 @@ class VideoRequest(BaseModel):
     aspect_ratio: str | None = None
     resolution: str | None = None
     timeout: int | None = None
+    account_id: str | None = None   # Pin one account (id or label from the admin Account Pool); omit to rotate as before
     extra: str | None = None
     image: Any = None
     images: list | None = None
@@ -1963,8 +1969,15 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
                     ACCOUNT_POOL.release(old_id)
                 cur_acc = None
                 try:
-                    alt = lease(rotate=True, force_rotate=True, kind=kind,
-                                extra_exclude=None if busy else tried_ids)
+                    # A pinned account never fails over: a retry re-leases
+                    # the same account (an outage is retried on it; any
+                    # other failure breaks out just below, since the
+                    # re-leased account is the one that just failed).
+                    if account_id:
+                        alt = lease(account_id=account_id, kind=kind)
+                    else:
+                        alt = lease(rotate=True, force_rotate=True, kind=kind,
+                                    extra_exclude=None if busy else tried_ids)
                 except (MuseAuthError, MuseGenerationError) as lease_err:
                     raise (lease_err if isinstance(lease_err, MuseQuotaExhaustedError) else last_exc)
                 cur_acc = alt
@@ -2120,7 +2133,8 @@ def _prepare_reference_images(images: list[str]) -> list[str]:
 
 
 def _queue_image(req: ImageRequest, prompt: str, reference_images: list[str],
-                 idempotency_key: str | None = None):
+                 idempotency_key: str | None = None,
+                 account_id: str | None = None):
     """Opt-in polling avoids reverse-proxy timeouts; no generation is repeated by polling."""
     if idempotency_key and len(idempotency_key) > 256:
         raise HTTPException(400, "Idempotency-Key too long")
@@ -2158,6 +2172,7 @@ def _queue_image(req: ImageRequest, prompt: str, reference_images: list[str],
         try:
             res, acc_id = _run_generation(
                 prompt, "image", req.timeout or CFG.image_timeout,
+                account_id=account_id,
                 reference_images=reference_images,
                 on_progress=lambda p: store.update_task(tid, progress=p),
                 on_acquired=_on_acquired, on_account=timing.account,
@@ -2182,7 +2197,11 @@ def _queue_image(req: ImageRequest, prompt: str, reference_images: list[str],
 def create_image_task(req: ImageRequest,
                       idempotency_key: str | None = Header(default=None), _=Depends(auth)):
     refs = _prepare_reference_images(_image_references(req))
-    return _queue_image(req, build_image_prompt(req, _reference_kinds(refs)), refs, idempotency_key)
+    # Only resolve when pinned: an unpinned pick here would consume a
+    # rotation step for an account the worker never uses.
+    acc_id = _pick_account(req.account_id)["id"] if req.account_id else None
+    return _queue_image(req, build_image_prompt(req, _reference_kinds(refs)), refs,
+                        idempotency_key, account_id=acc_id)
 
 
 @app.get("/v1/images/tasks/{task_id}")
@@ -2199,26 +2218,30 @@ def get_image_task(task_id: str, _=Depends(auth)):
 
 
 @app.post("/v1/images/generations")
-async def images_generations(req: ImageRequest, _=Depends(auth)):
+async def images_generations(req: ImageRequest, response: Response = None, _=Depends(auth)):
     ref_images = await asyncio.to_thread(
         _prepare_reference_images, _image_references(req))
 
     prompt = build_image_prompt(req, _reference_kinds(ref_images))
     timeout = req.timeout or CFG.image_timeout
+    acc_id = _pick_account(req.account_id)["id"] if req.account_id else None
     if req.async_:
-        return _queue_image(req, prompt, ref_images)
+        return _queue_image(req, prompt, ref_images, account_id=acc_id)
     try:
-        res, _acc = await asyncio.to_thread(
-            _run_generation, prompt, "image", timeout, reference_images=ref_images)
+        res, served_by = await asyncio.to_thread(
+            _run_generation, prompt, "image", timeout, account_id=acc_id,
+            reference_images=ref_images)
     except MuseAuthError as exc:
         raise HTTPException(401, str(exc)) from exc
     except MuseGenerationError as exc:
         raise HTTPException(502, str(exc)) from exc
+    if response is not None and served_by:
+        response.headers["X-Muse-Account"] = served_by
     return _image_response(req, res)
 
 
 @app.post("/v1/images/edits")
-async def images_edits(request: Request, _=Depends(auth)):
+async def images_edits(request: Request, response: Response = None, _=Depends(auth)):
     """OpenAI-compatible image-to-image / image-editing endpoint, supporting multipart/form-data and application/json."""
     content_type = request.headers.get("content-type", "").lower()
     prompt = ""
@@ -2227,6 +2250,7 @@ async def images_edits(request: Request, _=Depends(auth)):
     aspect_ratio = None
     response_format = "url"
     timeout = None
+    account_id = None
     ref_image_data: list[str] = []
     async_mode = False
 
@@ -2239,6 +2263,7 @@ async def images_edits(request: Request, _=Depends(auth)):
         size = form.get("size")
         aspect_ratio = form.get("aspect_ratio")
         response_format = form.get("response_format") or "url"
+        account_id = form.get("account_id") or None
         timeout_val = form.get("timeout")
         if timeout_val:
             try:
@@ -2278,6 +2303,7 @@ async def images_edits(request: Request, _=Depends(auth)):
         size = body.get("size")
         aspect_ratio = body.get("aspect_ratio")
         response_format = body.get("response_format") or "url"
+        account_id = body.get("account_id") or None
         timeout = body.get("timeout")
         raw_images = body.get("images")
         if raw_images is not None and not isinstance(raw_images, list):
@@ -2296,6 +2322,7 @@ async def images_edits(request: Request, _=Depends(auth)):
         aspect_ratio=aspect_ratio,
         response_format=response_format,
         timeout=timeout,
+        account_id=account_id,
         images=ref_image_data,
         **{"async": async_mode}
     )
@@ -2303,17 +2330,20 @@ async def images_edits(request: Request, _=Depends(auth)):
         _prepare_reference_images, ref_image_data)
     full_prompt = build_image_prompt(req_obj, _reference_kinds(ref_image_data))
     gen_timeout = timeout or CFG.image_timeout
+    acc_id = _pick_account(account_id)["id"] if account_id else None
     if req_obj.async_:
-        return _queue_image(req_obj, full_prompt, ref_image_data)
+        return _queue_image(req_obj, full_prompt, ref_image_data, account_id=acc_id)
     try:
-        res, _acc = await asyncio.to_thread(
+        res, served_by = await asyncio.to_thread(
             _run_generation, full_prompt, "image", gen_timeout,
-            reference_images=ref_image_data)
+            account_id=acc_id, reference_images=ref_image_data)
     except MuseAuthError as exc:
         raise HTTPException(401, str(exc)) from exc
     except MuseGenerationError as exc:
         raise HTTPException(502, str(exc)) from exc
 
+    if response is not None and served_by:
+        response.headers["X-Muse-Account"] = served_by
     return _image_response(req_obj, res)
 
 
@@ -2329,6 +2359,9 @@ async def create_video(req: VideoRequest, _=Depends(auth)):
 
     prompt = build_video_prompt(req, kinds)
     timeout = req.timeout or CFG.video_timeout
+    # Only resolve when pinned: an unpinned pick here would consume a
+    # rotation step for an account the worker never uses.
+    pinned_id = _pick_account(req.account_id)["id"] if req.account_id else None
     task = store.create_task("video", req.prompt)
     store.update_task(task["id"], api_prompt=prompt, queue_elapsed=0.0)
 
@@ -2342,7 +2375,7 @@ async def create_video(req: VideoRequest, _=Depends(auth)):
         try:
             def prog_cb(p):
                 store.update_task(task["id"], progress=p)
-            res, acc_id = _run_generation(prompt, "video", timeout, on_progress=prog_cb,
+            res, acc_id = _run_generation(prompt, "video", timeout, account_id=pinned_id, on_progress=prog_cb,
                                           reference_images=ref_images, on_acquired=_on_acquired, on_account=timing.account,
                 on_queue=timing.queued, on_error=timing.error)
             vurl = media_url(res["filename"])
@@ -2456,7 +2489,7 @@ def _chat_usage(prompt: str, completion: str) -> dict:
     return {"prompt_tokens": p, "completion_tokens": c, "total_tokens": p + c}
 
 
-def _resolve_chat_account(value: str) -> dict | None:
+def _resolve_account(value: str) -> dict | None:
     """Resolve an account by id or by label (the human-readable name
     in the admin Account Pool, e.g. "acc1" — much easier to remember
     than the id). An id wins when it matches; then an exact label;
@@ -2481,7 +2514,7 @@ def _resolve_chat_account(value: str) -> dict | None:
     return None
 
 
-def _pick_chat_account(account_id: str | None,
+def _pick_account(account_id: str | None,
                        empty_message: str = "No account available; import cookies on the admin page first") -> dict:
     """Pick the account a chat request runs on.
 
@@ -2493,7 +2526,7 @@ def _pick_chat_account(account_id: str | None,
     the request fails instead of switching to a backup account (see
     safe_chat_stream's `pinned` flag)."""
     if account_id:
-        acc = _resolve_chat_account(account_id)
+        acc = _resolve_account(account_id)
         if not acc or not acc.get("enabled", True):
             raise HTTPException(400, f"Account {account_id} does not exist or is disabled (use the account id, the full label, or the name before @ in the label)")
         if not acc.get("cookies"):
@@ -2566,7 +2599,7 @@ async def chat_completions(req: ChatRequest, response: Response = None, _=Depend
 
     model = resolve_model(req.model, default="muse-spark")
     timeout = int(req.timeout or CFG.chat_timeout)
-    acc = _pick_chat_account(req.account_id)
+    acc = _pick_account(req.account_id)
     pinned = req.account_id is not None
 
     cid = "chatcmpl-" + uuid.uuid4().hex[:24]
@@ -2748,7 +2781,7 @@ async def responses_api(req: ResponsesRequest, response: Response = None, _=Depe
 
     model = resolve_model(req.model, default="muse-spark")
     timeout = int(req.timeout or CFG.chat_timeout)
-    acc = _pick_chat_account(req.account_id)
+    acc = _pick_account(req.account_id)
     pinned = req.account_id is not None
 
     rid = "resp_" + uuid.uuid4().hex[:24]
@@ -2901,7 +2934,7 @@ async def anthropic_messages(req: AnthropicMessagesRequest, response: Response =
         raise HTTPException(400, "messages is empty")
 
     model = resolve_model(req.model, default="muse-spark")
-    acc = _pick_chat_account(req.account_id,
+    acc = _pick_account(req.account_id,
                              "No usable account; import cookies on the admin page first")
     pinned = req.account_id is not None
 
