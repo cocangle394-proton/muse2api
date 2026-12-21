@@ -798,7 +798,7 @@ t = requests.post(<span class="s">"BASE/v1/videos"</span>, json={<span class="s"
           <tr><td class="mono">PATCH</td><td class="mono">/admin/accounts/{id}</td><td>Rename / enable or disable</td></tr>
           <tr><td class="mono">DELETE</td><td class="mono">/admin/accounts/{id}</td><td>Delete account</td></tr>
           <tr><td class="mono">POST</td><td class="mono">/admin/accounts/{id}/test</td><td>Verify the session for real (also refreshes quota)</td></tr>
-          <tr><td class="mono">POST</td><td class="mono">/admin/accounts/{id}/open-chat</td><td>Open a manual muse.ai chat tab for this account (isolated tab; closing it does not affect generation)</td></tr>
+          <tr><td class="mono">POST</td><td class="mono">/admin/accounts/{id}/open-chat</td><td>Open a manual muse.ai chat tab for this account (isolated tab; closing it does not affect generation). The inspector URL goes through this same port, so it also works through a Cloudflare Tunnel that only forwards 18610 — no need to expose the browser's DevTools port.</td></tr>
           <tr><td class="mono">POST</td><td class="mono">/admin/accounts/{id}/close-chat</td><td>Close this account's manual chat tab</td></tr>
           <tr><td class="mono">GET</td><td class="mono">/admin/manual-chats</td><td>List open manual chat tabs</td></tr>
           <tr><td class="mono">POST</td><td class="mono">/admin/accounts/{id}/quota</td><td>Read this account's remaining quota live</td></tr>

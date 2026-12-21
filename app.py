@@ -18,6 +18,8 @@ Admin (account-pool management UI at GET /):
   GET    /admin/accounts/{id}/open-chat  (status of that account's manual tab)
   POST   /admin/accounts/{id}/close-chat  (close the manual tab; generation is unaffected)
   GET    /admin/manual-chats  (list open manual chat tabs)
+  GET    /devtools/*  (DevTools frontend files proxied through this port, so Open chat works through a tunnel that only forwards 18610)
+  WS     /devtools/page/{target_id}  (that tab's CDP websocket, token-gated)
   POST   /admin/accounts/{id}/relogin
   POST   /admin/accounts/{id}/login  (log in with email + password and refresh the cookies)
   POST   /admin/backup  (manual backup: upload the current data to B2 as a new bundle)
@@ -44,6 +46,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import queue
 import shutil
 import subprocess
@@ -53,7 +56,8 @@ import time
 import uuid
 import zipfile
 
-from fastapi import Body, Depends, FastAPI, Header, HTTPException, Request
+from fastapi import (Body, Depends, FastAPI, Header, HTTPException, Request,
+                     WebSocket, WebSocketDisconnect)
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import (FileResponse, HTMLResponse, JSONResponse,
                                Response, StreamingResponse)
@@ -3216,16 +3220,220 @@ async def relogin_account(aid: str, _=Depends(auth)):
 # closing the manual tab (POST .../close-chat) disposes only that
 # context. Closing the inspector tab in the browser alone does NOT
 # close the server tab — the admin's "Close chat" button does.
-def _manual_chat_urls(request: Request, target_id: str) -> dict:
-    host = request.url.hostname or "127.0.0.1"
-    cdp = CFG.cdp_port
+#
+# The inspector is served through THIS server (port 18610), not
+# through Chrome's own DevTools port (19210): the DevTools frontend
+# files are proxied at GET /devtools/* and the tab's CDP websocket at
+# /devtools/page/{target_id}. That is what makes Open chat work
+# through any tunnel that only forwards 18610 (e.g. a Cloudflare
+# Tunnel) — and it keeps the unauthenticated CDP port off the
+# network: the websocket only accepts a short-lived, per-tab token
+# minted by open-chat. The static frontend files are public Chrome
+# UI files (the same ones Google serves), so they need no auth; the
+# websocket is the only sensitive part and it is token-gated.
+_CDP_TOKENS: dict[str, dict] = {}
+_CDP_TOKENS_LOCK = threading.Lock()
+_CDP_TOKEN_TTL = 1800  # 30 minutes; validated at handshake, the live connection then stays up
+
+
+def _cdp_token_prune(now: float | None = None) -> None:
+    now = time.time() if now is None else now
+    for token, rec in list(_CDP_TOKENS.items()):
+        if rec["expires_at"] <= now:
+            del _CDP_TOKENS[token]
+
+
+def _cdp_token_for(target_id: str, account_id: str) -> str:
+    """Reuse an unexpired token for this tab, else mint a fresh one."""
+    now = time.time()
+    with _CDP_TOKENS_LOCK:
+        _cdp_token_prune(now)
+        for token, rec in _CDP_TOKENS.items():
+            if rec["target_id"] == target_id and rec["expires_at"] > now:
+                return token
+        token = secrets.token_urlsafe(24)
+        _CDP_TOKENS[token] = {"target_id": target_id, "account_id": account_id,
+                              "expires_at": now + _CDP_TOKEN_TTL}
+        return token
+
+
+def _cdp_token_check(token: str | None, target_id: str) -> bool:
+    if not token:
+        return False
+    with _CDP_TOKENS_LOCK:
+        rec = _CDP_TOKENS.get(token)
+        if not rec:
+            return False
+        if rec["expires_at"] <= time.time():
+            del _CDP_TOKENS[token]
+            return False
+        return rec["target_id"] == target_id
+
+
+def _cdp_token_revoke(target_id: str) -> None:
+    with _CDP_TOKENS_LOCK:
+        for token, rec in list(_CDP_TOKENS.items()):
+            if rec["target_id"] == target_id:
+                del _CDP_TOKENS[token]
+
+
+def _manual_chat_urls(request: Request, target_id: str, account_id: str) -> dict:
+    """Inspector URLs that go through this server's own port, so they
+    work through a tunnel that only forwards 18610. The Host header
+    is used as-is (it is exactly what the browser used to reach us),
+    and X-Forwarded-Proto decides ws vs wss: a tunnel terminates TLS,
+    so uvicorn itself always sees http. The DevTools frontend takes
+    `?ws=` for a ws:// target and `?wss=` for a wss:// target."""
+    host = (request.headers.get("host") or request.url.hostname
+            or "127.0.0.1").strip()
+    scheme = (request.headers.get("x-forwarded-proto")
+              or request.url.scheme or "http").split(",")[0].strip().lower()
+    token = _cdp_token_for(target_id, account_id)
+    if scheme == "https":
+        if host.endswith(":443"):
+            host = host[:-4]
+        base = f"https://{host}"
+        param = f"wss={host}/devtools/page/{target_id}?token={token}"
+    else:
+        if host.endswith(":80"):
+            host = host[:-3]
+        base = f"http://{host}"
+        param = f"ws={host}/devtools/page/{target_id}?token={token}"
+    direct_host = request.url.hostname or "127.0.0.1"
     return {
-        "inspector_url": (f"http://{host}:{cdp}/devtools/inspector.html"
-                          f"?ws={host}:{cdp}/devtools/page/{target_id}"),
+        "inspector_url": f"{base}/devtools/inspector.html?{param}",
         "devtools_url": ("https://chrome-devtools-frontend.appspot.com/"
                          "serve_rev/@320e043c27115e490236803d38a3bac84239eff5"
-                         f"/inspector.html?ws={host}:{cdp}/devtools/page/{target_id}"),
+                         f"/inspector.html?{param}"),
+        # Fallback for direct tailnet access to Chrome's DevTools port.
+        "inspector_direct_url": (
+            f"http://{direct_host}:{CFG.cdp_port}/devtools/inspector.html"
+            f"?ws={direct_host}:{CFG.cdp_port}/devtools/page/{target_id}"),
     }
+
+
+@app.get("/devtools/{path:path}")
+async def cdp_devtools_static(path: str):
+    """Proxy Chrome's DevTools frontend files through this server.
+    Public UI files only — no account data passes through here, and
+    /json/* (which lists targets) is deliberately NOT proxied."""
+    if not path or ".." in path.split("/"):
+        raise HTTPException(404, "Not found")
+
+    def _fetch():
+        import requests
+        r = requests.get(f"http://127.0.0.1:{CFG.cdp_port}/devtools/{path}",
+                         timeout=15)
+        return r.status_code, r.headers.get("content-type",
+                                            "application/octet-stream"), r.content
+
+    try:
+        status, ctype, content = await asyncio.to_thread(_fetch)
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(502, f"DevTools frontend unreachable: {exc}") from exc
+    if status == 404:
+        raise HTTPException(404, "Not found")
+    return Response(content=content, media_type=ctype, status_code=status)
+
+
+@app.websocket("/devtools/page/{target_id}")
+async def cdp_page_proxy(websocket: WebSocket, target_id: str,
+                         token: str | None = None):
+    """Proxy one manual tab's CDP websocket through this server.
+    Token-gated: the token is minted by open-chat, bound to this
+    target, and expires 30 minutes after minting (the live
+    connection is not cut when it expires). The upstream CDP
+    connection runs in a thread via websocket-client (a hard
+    dependency); the two directions are bridged with queues."""
+    if not _cdp_token_check(token, target_id):
+        await websocket.close(code=4403)
+        return
+    await websocket.accept()
+    loop = asyncio.get_running_loop()
+    inbox: asyncio.Queue = asyncio.Queue()
+    outbox: queue.Queue = queue.Queue()
+    stop = threading.Event()
+
+    def _pump(upstream) -> None:
+        from websocket import WebSocketTimeoutException
+        upstream.settimeout(0.05)
+        while not stop.is_set():
+            try:
+                while True:
+                    upstream.send(outbox.get_nowait())
+            except queue.Empty:
+                pass
+            except Exception:
+                break
+            try:
+                msg = upstream.recv()
+            except WebSocketTimeoutException:
+                continue
+            except Exception:
+                break
+            try:
+                loop.call_soon_threadsafe(inbox.put_nowait, msg)
+            except Exception:
+                break
+        stop.set()
+
+    try:
+        from websocket import create_connection
+        upstream = await asyncio.to_thread(
+            create_connection,
+            f"ws://127.0.0.1:{CFG.cdp_port}/devtools/page/{target_id}",
+            timeout=10, max_size=256 << 20)
+    except Exception:
+        await websocket.close(code=1011)
+        return
+    pump = threading.Thread(target=_pump, args=(upstream,), daemon=True)
+    pump.start()
+
+    async def _browser_to_upstream() -> None:
+        try:
+            while not stop.is_set():
+                msg = await websocket.receive()
+                if msg["type"] == "websocket.disconnect":
+                    break
+                data = msg.get("text") if "text" in msg else msg.get("bytes")
+                if data is not None:
+                    outbox.put(data)
+        except WebSocketDisconnect:
+            pass
+        except Exception:
+            pass
+        finally:
+            stop.set()
+
+    async def _upstream_to_browser() -> None:
+        try:
+            while not stop.is_set():
+                try:
+                    msg = await asyncio.wait_for(inbox.get(), timeout=0.5)
+                except asyncio.TimeoutError:
+                    continue
+                if isinstance(msg, bytes):
+                    await websocket.send_bytes(msg)
+                else:
+                    await websocket.send_text(msg)
+        except (WebSocketDisconnect, Exception):
+            pass
+        finally:
+            stop.set()
+
+    try:
+        await asyncio.gather(_browser_to_upstream(), _upstream_to_browser())
+    finally:
+        stop.set()
+        pump.join(timeout=2)
+        try:
+            await asyncio.to_thread(upstream.close)
+        except Exception:
+            pass
+        try:
+            await websocket.close()
+        except Exception:
+            pass
 
 
 @app.post("/admin/accounts/{aid}/open-chat")
@@ -3249,7 +3457,7 @@ async def open_account_chat(aid: str, request: Request, _=Depends(auth)):
         raise
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(500, f"Could not open the chat tab: {exc}") from exc
-    return {**res, **_manual_chat_urls(request, res["target_id"]),
+    return {**res, **_manual_chat_urls(request, res["target_id"], aid),
             "note": ("Closing the inspector tab in your browser does not "
                      "close the server tab — use Close chat in the admin UI.")}
 
@@ -3259,11 +3467,15 @@ def get_account_chat(aid: str, request: Request, _=Depends(auth)):
     rec = engine.get_manual_chat(aid)
     if not rec:
         return {"open": False, "account_id": aid}
-    return {"open": True, **rec, **_manual_chat_urls(request, rec["target_id"])}
+    return {"open": True, **rec,
+            **_manual_chat_urls(request, rec["target_id"], aid)}
 
 
 @app.post("/admin/accounts/{aid}/close-chat")
 async def close_account_chat(aid: str, _=Depends(auth)):
+    rec = engine.get_manual_chat(aid)
+    if rec:
+        _cdp_token_revoke(rec["target_id"])
     closed = await asyncio.to_thread(engine.close_manual_chat, aid)
     return {"ok": True, "closed": closed, "account_id": aid}
 
@@ -3272,7 +3484,8 @@ async def close_account_chat(aid: str, _=Depends(auth)):
 def list_manual_chats(request: Request, _=Depends(auth)):
     out = []
     for rec in engine.list_manual_chats():
-        out.append({**rec, **_manual_chat_urls(request, rec["target_id"])})
+        out.append({**rec, **_manual_chat_urls(request, rec["target_id"],
+                                              rec["account_id"])})
     return {"chats": out}
 
 
