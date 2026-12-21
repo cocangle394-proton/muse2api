@@ -2459,9 +2459,11 @@ def _chat_usage(prompt: str, completion: str) -> dict:
 def _resolve_chat_account(value: str) -> dict | None:
     """Resolve an account by id or by label (the human-readable name
     in the admin Account Pool, e.g. "acc1" — much easier to remember
-    than the id). An id wins when it matches; a label must match
-    exactly one account, or the request is a 400 telling the caller
-    to use the id instead."""
+    than the id). An id wins when it matches; then an exact label;
+    then the name before "@" in the label, since live labels are
+    email-style ("acc1@muse.crocoda.qzz.io") and nobody types the
+    whole thing. A short name must match exactly one account, or the
+    request is a 400 telling the caller to use the id instead."""
     acc = store.get_account(value)
     if acc:
         return acc
@@ -2470,6 +2472,12 @@ def _resolve_chat_account(value: str) -> dict | None:
         return matches[0]
     if len(matches) > 1:
         raise HTTPException(400, f"Several accounts share the label {value}; use the account id instead")
+    short = [a for a in store.accounts
+             if (a.get("label") or "").split("@")[0] == value]
+    if len(short) == 1:
+        return short[0]
+    if len(short) > 1:
+        raise HTTPException(400, f"Several accounts share the short name {value}; use the account id instead")
     return None
 
 
@@ -2487,7 +2495,7 @@ def _pick_chat_account(account_id: str | None,
     if account_id:
         acc = _resolve_chat_account(account_id)
         if not acc or not acc.get("enabled", True):
-            raise HTTPException(400, f"Account {account_id} does not exist or is disabled (use an id or label from the Account Pool)")
+            raise HTTPException(400, f"Account {account_id} does not exist or is disabled (use the account id, the full label, or the name before @ in the label)")
         if not acc.get("cookies"):
             raise HTTPException(400, f"Account {account_id} has no cookies")
         return acc

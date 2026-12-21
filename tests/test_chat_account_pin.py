@@ -144,6 +144,31 @@ class ChatAccountPinTests(unittest.TestCase):
         self.assertEqual(self.calls, [])
         self.assertIn("Several accounts share the label", res["body"].decode())
 
+    def test_pinned_by_short_name_of_email_label(self):
+        # Live labels are email-style ("acc1@muse.crocoda.qzz.io");
+        # the name before @ is enough.
+        acc = app.store.add_account({"hatch_sess": "m"}, "mail@muse.example.io")
+        acc["ok"] = True
+        acc["synced_at"] = int(time.time())
+        res = self._post("/v1/chat/completions", {
+            "model": "muse-spark",
+            "messages": [{"role": "user", "content": "hi"}],
+            "account_id": "mail"})
+        self.assertEqual(res["status"], 200, res["body"])
+        self.assertEqual(self.calls[-1]["account_id"], acc["id"])
+        self.assertEqual(res["headers"].get("x-muse-account"), acc["id"])
+
+    def test_ambiguous_short_name_is_400(self):
+        app.store.add_account({"hatch_sess": "m1"}, "mail@a.example.io")
+        app.store.add_account({"hatch_sess": "m2"}, "mail@b.example.io")
+        res = self._post("/v1/chat/completions", {
+            "model": "muse-spark",
+            "messages": [{"role": "user", "content": "hi"}],
+            "account_id": "mail"})
+        self.assertEqual(res["status"], 400, res["body"])
+        self.assertEqual(self.calls, [])
+        self.assertIn("Several accounts share the short name", res["body"].decode())
+
     def test_disabled_account_is_400(self):
         self.b["enabled"] = False
         res = self._post("/v1/chat/completions", {
