@@ -29,6 +29,7 @@ Admin (account-pool management UI at GET /):
   GET    /admin/accounts/{id}/open-chat  (status of that account's manual tab)
   POST   /admin/accounts/{id}/close-chat  (close the manual tab; generation is unaffected)
   GET    /admin/manual-chats  (list open manual chat tabs)
+  POST   /admin/approve  (auto-approve one account's pending approvals: chat first, then the home "Needs review" panel; Allow Always first)
   GET    /devtools/*  (DevTools frontend files proxied through this port, so Open chat works through a tunnel that only forwards 18610)
   WS     /devtools/page/{target_id}  (that tab's CDP websocket, token-gated)
   POST   /admin/accounts/{id}/relogin
@@ -74,6 +75,7 @@ from fastapi.responses import (FileResponse, HTMLResponse, JSONResponse,
                                Response, StreamingResponse)
 from pydantic import model_validator, BaseModel, Field, SecretStr, field_validator
 
+from approve import DEFAULT_SUMMON, GEN_LOCK_TIMEOUT, normalize_thread, run_auto_approve
 from config import CFG
 from engine import (ESSENTIAL_COOKIES, MAX_REFERENCE_IMAGE_BYTES,
                     MAX_REFERENCE_IMAGES, MAX_REFERENCE_TOTAL_BYTES,
@@ -349,6 +351,28 @@ def _account_operation(aid: str):
         finally:
             _clear_account_proxy()
             ACCOUNT_POOL.release(aid)
+
+
+@contextmanager
+def _account_lease(aid: str):
+    """Like _account_operation, but without touching any browser page:
+    the auto-approve run drives the account's manual tab itself, so
+    the lease must not close a page when it ends (that would dispose
+    the manual tab's context)."""
+    with ACCOUNT_POOL.cond:
+        account = store.get_account(aid)
+        if not account:
+            raise HTTPException(404, "Account does not exist")
+        if aid in ACCOUNT_POOL.busy_accounts:
+            raise HTTPException(409, "Account is running a task or check; please try again later")
+        ACCOUNT_POOL.busy_accounts.add(aid)
+        account = copy.deepcopy(account)
+    try:
+        _bind_account_proxy(account)
+        yield account
+    finally:
+        _clear_account_proxy()
+        ACCOUNT_POOL.release(aid)
 
 
 # ------------------------- OpenAI-style error responses -------------------------
@@ -3584,6 +3608,77 @@ def list_manual_chats(request: Request, _=Depends(auth)):
         out.append({**rec, **_manual_chat_urls(request, rec["target_id"],
                                               rec["account_id"])})
     return {"chats": out}
+
+
+class ApproveRequest(BaseModel):
+    account_id: str
+    thread: str | None = None
+    summon: str | None = None
+
+
+@app.post("/admin/approve")
+async def auto_approve(req: ApproveRequest, _=Depends(auth)):
+    """Approve one account's pending muse.ai approvals automatically.
+
+    Order (Boss-approved 2026-12-21): chat approve first, then the home
+    "Needs review" panel; if no "Needs review" item is seen, done.
+    1. Chat (only when `thread` is given): open the thread in the
+       account's manual tab, send the summon message, wait for the
+       reply, then approve again in the chat for certainty (click any
+       card that surfaced there, else send the summon once more).
+    2. Panel: https://muse.ai/ -> "Needs review" -> Review -> click
+       every card. Button priority is Always allow -> Allow -> Allow
+       for this task -> Allow once (the menu is read fresh per card;
+       its contents vary by approval type). Deny is never clicked.
+    3. Close the manual tab and return {"account_id", "account_label",
+       "thread", "approved": [{title, button, always, surface}],
+       "remaining": n, "failed": [{surface, title, reason}]}.
+       Every clicked card is also appended to
+       data/approval-audit.jsonl.
+
+    `account_id` is required and pinned (id, exact label, or the short
+    name before "@" in the label — same as the chat pin); a bad,
+    disabled or cookie-less account is a 400, never a silent fallback.
+    A busy account (or a busy server) is a 409 — the caller retries.
+
+    `thread` accepts two forms, both normalized to a full URL:
+      - a full link: https://muse.ai/thread/<uuid>
+      - a bare id: <uuid>  (the part after /thread/)
+    A chat title (e.g. "I can't directly query http") is NOT a thread
+    identifier and is a 400. Omit `thread` to skip the chat steps and
+    approve from the panel only. A thread that belongs to another
+    account does not load in this account's tab; that is reported in
+    `failed`, not a crash.
+
+    Chatting "approve" does not approve by itself — there is no such
+    path in the muse.ai web code. Chat only surfaces the cards; the
+    approval itself is always the button click.
+    """
+    acc = _pick_account(req.account_id)
+    try:
+        thread_url = normalize_thread(req.thread)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    summon = (req.summon or "").strip() or DEFAULT_SUMMON
+
+    def _run():
+        if not GEN_LOCK.acquire(timeout=GEN_LOCK_TIMEOUT):
+            raise HTTPException(409, "Server is busy; try again later")
+        try:
+            with _account_lease(acc["id"]) as account:
+                return run_auto_approve(engine, account,
+                                        thread_url=thread_url, summon=summon,
+                                        proxy=_account_proxy(account),
+                                        data_dir=CFG.data_dir)
+        finally:
+            GEN_LOCK.release()
+
+    try:
+        return await asyncio.to_thread(_run)
+    except HTTPException:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(500, f"Auto-approve failed: {exc}") from exc
 
 
 @app.post("/admin/accounts/{aid}/cookies")
