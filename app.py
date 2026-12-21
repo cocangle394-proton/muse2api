@@ -5,7 +5,8 @@ OpenAI-compatible:
   POST /v1/responses                 (OpenAI Responses API; Codex default)
   POST /v1/messages                  (Anthropic Messages API)
   All three chat endpoints accept an optional `account_id` in the body to pin one account
-  (id from the admin Account Pool); omit it to rotate accounts as before. The account that
+  (its id or its label from the admin Account Pool, e.g. "acc1"); omit it to rotate
+  accounts as before. The account that
   answered is returned in the `X-Muse-Account` response header. A pinned account that
   fails does not fail over to another account.
   POST /v1/images/generations
@@ -1064,7 +1065,7 @@ class ChatRequest(BaseModel):
     max_tokens: int | None = None
     timeout: int | None = None
     prompt: str | None = None       # Compatible with clients that put prompt directly at the top level
-    account_id: str | None = None   # Pin one account (id from the admin Account Pool); omit to rotate as before
+    account_id: str | None = None   # Pin one account (id or label from the admin Account Pool); omit to rotate as before
     # These are declared only so they can be read; muse.ai does nothing with them
     tools: list | None = None
     tool_choice: object | None = None
@@ -1080,7 +1081,7 @@ class ResponsesRequest(BaseModel):
     stream: bool = False
     max_output_tokens: int | None = None
     timeout: int | None = None
-    account_id: str | None = None   # Pin one account (id from the admin Account Pool); omit to rotate as before
+    account_id: str | None = None   # Pin one account (id or label from the admin Account Pool); omit to rotate as before
     tools: list | None = None
     store: bool | None = None
 
@@ -2455,6 +2456,23 @@ def _chat_usage(prompt: str, completion: str) -> dict:
     return {"prompt_tokens": p, "completion_tokens": c, "total_tokens": p + c}
 
 
+def _resolve_chat_account(value: str) -> dict | None:
+    """Resolve an account by id or by label (the human-readable name
+    in the admin Account Pool, e.g. "acc1" — much easier to remember
+    than the id). An id wins when it matches; a label must match
+    exactly one account, or the request is a 400 telling the caller
+    to use the id instead."""
+    acc = store.get_account(value)
+    if acc:
+        return acc
+    matches = [a for a in store.accounts if a.get("label") == value]
+    if len(matches) == 1:
+        return matches[0]
+    if len(matches) > 1:
+        raise HTTPException(400, f"Several accounts share the label {value}; use the account id instead")
+    return None
+
+
 def _pick_chat_account(account_id: str | None,
                        empty_message: str = "No account available; import cookies on the admin page first") -> dict:
     """Pick the account a chat request runs on.
@@ -2467,9 +2485,9 @@ def _pick_chat_account(account_id: str | None,
     the request fails instead of switching to a backup account (see
     safe_chat_stream's `pinned` flag)."""
     if account_id:
-        acc = store.get_account(account_id)
+        acc = _resolve_chat_account(account_id)
         if not acc or not acc.get("enabled", True):
-            raise HTTPException(400, f"Account {account_id} does not exist or is disabled")
+            raise HTTPException(400, f"Account {account_id} does not exist or is disabled (use an id or label from the Account Pool)")
         if not acc.get("cookies"):
             raise HTTPException(400, f"Account {account_id} has no cookies")
         return acc
@@ -2810,7 +2828,7 @@ class AnthropicMessagesRequest(BaseModel):
     max_tokens: int | None = 4096
     stream: bool = False
     temperature: float | None = None
-    account_id: str | None = None   # Pin one account (id from the admin Account Pool); omit to rotate as before
+    account_id: str | None = None   # Pin one account (id or label from the admin Account Pool); omit to rotate as before
     tools: list[dict] | None = None
 
 

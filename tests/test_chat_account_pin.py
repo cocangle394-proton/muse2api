@@ -122,6 +122,28 @@ class ChatAccountPinTests(unittest.TestCase):
         self.assertEqual(self.calls, [])
         self.assertIn("no-such-account", res["body"].decode())
 
+    def test_pinned_by_label_answers(self):
+        # "b" is the label of the second account — no id to remember.
+        res = self._post("/v1/chat/completions", {
+            "model": "muse-spark",
+            "messages": [{"role": "user", "content": "hi"}],
+            "account_id": "b"})
+        self.assertEqual(res["status"], 200, res["body"])
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(self.calls[0]["account_id"], self.b["id"])
+        self.assertTrue(self.calls[0]["pinned"])
+        self.assertEqual(res["headers"].get("x-muse-account"), self.b["id"])
+
+    def test_ambiguous_label_is_400(self):
+        app.store.add_account({"hatch_sess": "b2"}, "b")
+        res = self._post("/v1/chat/completions", {
+            "model": "muse-spark",
+            "messages": [{"role": "user", "content": "hi"}],
+            "account_id": "b"})
+        self.assertEqual(res["status"], 400, res["body"])
+        self.assertEqual(self.calls, [])
+        self.assertIn("Several accounts share the label", res["body"].decode())
+
     def test_disabled_account_is_400(self):
         self.b["enabled"] = False
         res = self._post("/v1/chat/completions", {

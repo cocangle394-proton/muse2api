@@ -743,7 +743,7 @@
       <div class="tblwrap"><table>
         <thead><tr><th>Model ID</th><th>Use</th><th>Endpoint</th></tr></thead>
         <tbody>
-          <tr><td class="mono">muse-spark</td><td>Text / code chat (streaming supported). Optional <span class="mono">account_id</span> in the body pins one account from the pool; the account that answered is in the <span class="mono">X-Muse-Account</span> response header.</td><td class="mono">POST /v1/chat/completions<br>POST /v1/responses<br>POST /v1/messages</td></tr>
+          <tr><td class="mono">muse-spark</td><td>Text / code chat (streaming supported). Optional <span class="mono">account_id</span> in the body pins one account from the pool — its id or its label (e.g. <span class="mono">acc1</span>); the account that answered is in the <span class="mono">X-Muse-Account</span> response header.</td><td class="mono">POST /v1/chat/completions<br>POST /v1/responses<br>POST /v1/messages</td></tr>
           <tr><td class="mono">muse-image</td><td>Text-to-image / image editing</td><td class="mono">POST /v1/images/generations</td></tr>
           <tr><td class="mono">muse-video</td><td>Text-to-video / image-to-video</td><td class="mono">POST /v1/videos → GET /v1/videos/{id}</td></tr>
         </tbody>
@@ -763,7 +763,7 @@ curl -X POST <span class="s">"BASE/v1/chat/completions"</span> \
   -d <span class="s">'{"model":"muse-spark","messages":[{"role":"user","content":"Write a Python quicksort"}]}'</span>
 
 <span class="c"># Streaming: add "stream":true; returns standard SSE (data: {...} / data: [DONE])</span>
-<span class="c"># Pin one account: add "account_id":"&lt;id from Account Pool&gt;" to the body (omit to rotate);</span>
+<span class="c"># Pin one account: add "account_id":"acc1" (id or label from Account Pool) to the body (omit to rotate);</span>
 <span class="c"># the account that answered is in the X-Muse-Account response header.</span></pre>
 
       <h4>3. Image generation (curl)</h4>
