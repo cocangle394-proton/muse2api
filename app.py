@@ -2,6 +2,12 @@
 
 OpenAI-compatible:
   POST /v1/chat/completions          (text / code chat, stream supported, Codex-compatible)
+  POST /v1/responses                 (OpenAI Responses API; Codex default)
+  POST /v1/messages                  (Anthropic Messages API)
+  All three chat endpoints accept an optional `account_id` in the body to pin one account
+  (id from the admin Account Pool); omit it to rotate accounts as before. The account that
+  answered is returned in the `X-Muse-Account` response header. A pinned account that
+  fails does not fail over to another account.
   POST /v1/images/generations
   POST /v1/videos  +  GET /v1/videos/{task_id}
   GET  /v1/models
@@ -877,8 +883,13 @@ def _renew_and_persist(acc_id: str, wake_vm: bool = True, force: bool = False) -
 
 def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
                      timeout: int, account_id: str | None,
-                     reference_images: list[str] | None = None):
-    """Acquire a generation slot before the account lease; release both after cleanup."""
+                     reference_images: list[str] | None = None,
+                     pinned: bool = False):
+    """Acquire a generation slot before the account lease; release both after cleanup.
+
+    With pinned=True the request stays on account_id: if that account
+    fails, the request fails instead of silently switching to a backup
+    account (the retry below only switches accounts when unpinned)."""
     import queue
     q = queue.Queue(maxsize=100)
     stop_event = threading.Event()
@@ -899,6 +910,8 @@ def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
                 if stop_event.is_set():
                     return
                 if attempt > 0:
+                    if pinned:
+                        break  # pinned: fail on this account, never switch to another
                     if leased_id:
                         ACCOUNT_POOL.release(leased_id)
                         leased_id = None
@@ -1051,6 +1064,7 @@ class ChatRequest(BaseModel):
     max_tokens: int | None = None
     timeout: int | None = None
     prompt: str | None = None       # Compatible with clients that put prompt directly at the top level
+    account_id: str | None = None   # Pin one account (id from the admin Account Pool); omit to rotate as before
     # These are declared only so they can be read; muse.ai does nothing with them
     tools: list | None = None
     tool_choice: object | None = None
@@ -1066,6 +1080,7 @@ class ResponsesRequest(BaseModel):
     stream: bool = False
     max_output_tokens: int | None = None
     timeout: int | None = None
+    account_id: str | None = None   # Pin one account (id from the admin Account Pool); omit to rotate as before
     tools: list | None = None
     store: bool | None = None
 
@@ -2440,6 +2455,30 @@ def _chat_usage(prompt: str, completion: str) -> dict:
     return {"prompt_tokens": p, "completion_tokens": c, "total_tokens": p + c}
 
 
+def _pick_chat_account(account_id: str | None,
+                       empty_message: str = "No account available; import cookies on the admin page first") -> dict:
+    """Pick the account a chat request runs on.
+
+    With account_id, that one account is pinned: it must exist, be
+    enabled and have cookies, or the request fails with a clear 400 —
+    it never silently falls back to rotation, or the caller would not
+    know which account answered. Without it, rotate as before.
+    A pinned account also stays pinned inside generation: if it fails,
+    the request fails instead of switching to a backup account (see
+    safe_chat_stream's `pinned` flag)."""
+    if account_id:
+        acc = store.get_account(account_id)
+        if not acc or not acc.get("enabled", True):
+            raise HTTPException(400, f"Account {account_id} does not exist or is disabled")
+        if not acc.get("cookies"):
+            raise HTTPException(400, f"Account {account_id} has no cookies")
+        return acc
+    acc = store.pick_account(rotate=True)
+    if not acc:
+        raise HTTPException(400, empty_message)
+    return acc
+
+
 def _usage_headers(headers: dict | None = None) -> dict:
     out = dict(headers or {})
     if CFG.estimate_usage:
@@ -2501,9 +2540,8 @@ async def chat_completions(req: ChatRequest, response: Response = None, _=Depend
 
     model = resolve_model(req.model, default="muse-spark")
     timeout = int(req.timeout or CFG.chat_timeout)
-    acc = store.pick_account(rotate=True)
-    if not acc:
-        raise HTTPException(400, "No account available; import cookies on the admin page first")
+    acc = _pick_chat_account(req.account_id)
+    pinned = req.account_id is not None
 
     cid = "chatcmpl-" + uuid.uuid4().hex[:24]
     created = int(time.time())
@@ -2535,7 +2573,7 @@ async def chat_completions(req: ChatRequest, response: Response = None, _=Depend
 
                 stream_gen = _tee(safe_chat_stream(
                     cookies, prompt, expires, timeout, account_id=acc_id,
-                    reference_images=images))
+                    pinned=pinned, reference_images=images))
                 if not tool_note:
                     for chunk in stream_gen:
                         for piece in _pace_text(chunk):
@@ -2595,12 +2633,12 @@ async def chat_completions(req: ChatRequest, response: Response = None, _=Depend
             except Exception as exc:
                 yield _sse({"error": {"message": f"Internal error: {exc}", "type": "server_error", "code": 500}})
         return StreamingResponse(sync_stream(), media_type="text/event-stream",
-                                 headers=_usage_headers(_SSE_HEADERS))
+                                 headers=_usage_headers({**_SSE_HEADERS, "X-Muse-Account": acc_id}))
 
     def run() -> str:
         return "".join(safe_chat_stream(
             cookies, prompt, expires, timeout, account_id=acc_id,
-            reference_images=images))
+            pinned=pinned, reference_images=images))
 
     try:
         text = await asyncio.to_thread(run)
@@ -2611,7 +2649,7 @@ async def chat_completions(req: ChatRequest, response: Response = None, _=Depend
 
     usage = _chat_usage(prompt, text)
     if response is not None:
-        response.headers.update(_usage_headers())
+        response.headers.update({**_usage_headers(), "X-Muse-Account": acc_id})
     if tool_note:
         calls, rest = parse_tool_calls(text)
         if calls:
@@ -2684,9 +2722,8 @@ async def responses_api(req: ResponsesRequest, response: Response = None, _=Depe
 
     model = resolve_model(req.model, default="muse-spark")
     timeout = int(req.timeout or CFG.chat_timeout)
-    acc = store.pick_account(rotate=True)
-    if not acc:
-        raise HTTPException(400, "No account available; import cookies on the admin page first")
+    acc = _pick_chat_account(req.account_id)
+    pinned = req.account_id is not None
 
     rid = "resp_" + uuid.uuid4().hex[:24]
     mid = "msg_" + uuid.uuid4().hex[:24]
@@ -2724,7 +2761,7 @@ async def responses_api(req: ResponsesRequest, response: Response = None, _=Depe
                 full = ""
                 for chunk in safe_chat_stream(
                         cookies, prompt, expires, timeout, account_id=acc_id,
-                        reference_images=images):
+                        pinned=pinned, reference_images=images):
                     full += chunk
                     yield _sse_event("response.output_text.delta", {
                         "type": "response.output_text.delta", "item_id": mid,
@@ -2747,12 +2784,12 @@ async def responses_api(req: ResponsesRequest, response: Response = None, _=Depe
                     "type": "response.failed",
                     "response": envelope("failed")})
         return StreamingResponse(sync_stream(), media_type="text/event-stream",
-                                 headers=_usage_headers(_SSE_HEADERS))
+                                 headers=_usage_headers({**_SSE_HEADERS, "X-Muse-Account": acc_id}))
 
     def run() -> str:
         return "".join(safe_chat_stream(
             cookies, prompt, expires, timeout, account_id=acc_id,
-            reference_images=images))
+            pinned=pinned, reference_images=images))
 
     try:
         text = await asyncio.to_thread(run)
@@ -2762,7 +2799,7 @@ async def responses_api(req: ResponsesRequest, response: Response = None, _=Depe
         raise HTTPException(502, str(exc))
 
     if response is not None:
-        response.headers.update(_usage_headers())
+        response.headers.update({**_usage_headers(), "X-Muse-Account": acc_id})
     return envelope("completed", text)
 
 
@@ -2773,6 +2810,7 @@ class AnthropicMessagesRequest(BaseModel):
     max_tokens: int | None = 4096
     stream: bool = False
     temperature: float | None = None
+    account_id: str | None = None   # Pin one account (id from the admin Account Pool); omit to rotate as before
     tools: list[dict] | None = None
 
 
@@ -2837,9 +2875,9 @@ async def anthropic_messages(req: AnthropicMessagesRequest, response: Response =
         raise HTTPException(400, "messages is empty")
 
     model = resolve_model(req.model, default="muse-spark")
-    acc = store.pick_account(rotate=True)
-    if not acc:
-        raise HTTPException(400, "No usable account; import cookies on the admin page first")
+    acc = _pick_chat_account(req.account_id,
+                             "No usable account; import cookies on the admin page first")
+    pinned = req.account_id is not None
 
     msg_id = "msg_" + uuid.uuid4().hex[:24]
     acc_id, cookies, expires = acc["id"], acc["cookies"], acc.get("cookies_exp")
@@ -2871,7 +2909,7 @@ async def anthropic_messages(req: AnthropicMessagesRequest, response: Response =
                     "content_block": {"type": "text", "text": ""},
                 })
                 raw_out: list[str] = []
-                for chunk in safe_chat_stream(cookies, prompt, expires, timeout, account_id=acc_id):
+                for chunk in safe_chat_stream(cookies, prompt, expires, timeout, account_id=acc_id, pinned=pinned):
                     raw_out.append(chunk)
                     for piece in _pace_text(chunk):
                         yield _sse_event("content_block_delta", {
@@ -2898,11 +2936,11 @@ async def anthropic_messages(req: AnthropicMessagesRequest, response: Response =
         return StreamingResponse(
             sync_stream(),
             media_type="text/event-stream; charset=utf-8",
-            headers=_usage_headers(_SSE_HEADERS),
+            headers=_usage_headers({**_SSE_HEADERS, "X-Muse-Account": acc_id}),
         )
 
     def run() -> str:
-        return "".join(safe_chat_stream(cookies, prompt, expires, timeout, account_id=acc_id))
+        return "".join(safe_chat_stream(cookies, prompt, expires, timeout, account_id=acc_id, pinned=pinned))
 
     try:
         text = await asyncio.to_thread(run)
@@ -2913,7 +2951,7 @@ async def anthropic_messages(req: AnthropicMessagesRequest, response: Response =
 
     usage = _chat_usage(prompt, text)
     if response is not None:
-        response.headers.update(_usage_headers())
+        response.headers.update({**_usage_headers(), "X-Muse-Account": acc_id})
     return {
         "id": msg_id,
         "type": "message",

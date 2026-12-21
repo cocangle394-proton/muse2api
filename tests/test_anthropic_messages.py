@@ -92,7 +92,7 @@ class AnthropicMessagesTests(unittest.TestCase):
         app.store.add_account({"hatch_sess": "x"}, "a")
         self.captured_prompts: list[str] = []
 
-        def fake_stream(cookies, prompt, expires, timeout, account_id=None):
+        def fake_stream(cookies, prompt, expires, timeout, account_id=None, pinned=False):
             self.captured_prompts.append(prompt)
             yield from REPLY
 

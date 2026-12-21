@@ -124,6 +124,31 @@ def main():
         expect(app.MAX_REFERENCE_IMAGES == 10,
                "client cap (10) must match the server cap")
 
+    # --- 9) Chat card: account picker + send + serving account ---
+    for token in ('id="chatInput"', 'id="chatAccount"', 'id="chatBtn"',
+                  'onclick="runChat()"', 'onclick="clearChat()"',
+                  'id="chatRes"', 'id="chatLog"', 'Chat test',
+                  'POST /v1/chat/completions', 'Auto (rotate)',
+                  'function runChat', 'function clearChat',
+                  'function refreshChatAccounts',
+                  'function chatAccountLabel',
+                  'body.account_id = accountId',
+                  "res.headers.get('x-muse-account')",
+                  'if (opts.returnHeaders) return {data, headers: r.headers};',
+                  '.chat-log{', '.chat-msg.user{', '.chat-msg.assistant{'):
+        expect(token in html, f"chat card missing {token!r}")
+    expect('refreshChatAccounts();' in html,
+           "chat account dropdown must refresh when the pool loads")
+    chat_fn = re.search(r"async function runChat\(\)\{(.*?)\n\}\nfunction clearChat",
+                        html, re.S)
+    expect(chat_fn is not None, "runChat() not found")
+    expect("'/v1/chat/completions'" in chat_fn.group(1),
+           "runChat must post to /v1/chat/completions")
+    expect("chatHistory.push({role: 'user', content: text})" in chat_fn.group(1),
+           "runChat must keep the conversation history")
+    expect("messages: chatHistory" in chat_fn.group(1),
+           "runChat must send the full history")
+
     print(f"test_playground_references: {checks} checks passed")
 
 
