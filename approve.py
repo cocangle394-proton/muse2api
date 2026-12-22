@@ -19,7 +19,10 @@ POST /admin/approve — Boss-approved design (2026-12-21):
   8. audit log (JSONL) with one line per clicked card
 
 Button priority (Boss rule: Always allow is mandatory whenever it is
-offered): Always allow -> Allow -> Allow for this task -> Allow once.
+offered): Always allow -> Allow -> Allow for this task -> Allow once
+-> Connect. Some cards (e.g. linking an external service) offer a
+"Connect" button instead of an Allow one — "Connect to ..." variants
+match by prefix — and it is clicked last.
 The dropdown menu is read fresh for every card — its contents vary by
 approval type (the Tailscale card's menu had exactly one item, "Always
 allow"; the muse2api card's menu did not yield it on the first run), so
@@ -57,7 +60,7 @@ DEFAULT_SUMMON = ("I approve all pending requests. Please show the approval "
                   "cards again in this chat so I can click Allow on each of them.")
 
 # Boss rule: Always allow is mandatory whenever it is offered.
-BUTTON_PRIORITY = ("Always allow", "Allow", "Allow for this task", "Allow once")
+BUTTON_PRIORITY = ("Always allow", "Allow", "Allow for this task", "Allow once", "Connect")
 _ALLOW_BUTTONS = frozenset(BUTTON_PRIORITY) | {"More allow options"}
 _DENY_RE = re.compile(r"deny", re.I)
 
@@ -158,9 +161,11 @@ def pick_button(menu_items, primary):
 
 
 def is_approvable(card: dict) -> bool:
-    """A card with an allow action. The collapsed "A task needs review"
-    summary (only a Review button) is not approvable."""
-    return bool(set(card.get("buttons") or []) & _ALLOW_BUTTONS)
+    """A card with an allow or connect action. The collapsed "A task
+    needs review" summary (only a Review button) is not approvable."""
+    return any(_label_match(b, label)
+               for b in (card.get("buttons") or [])
+               for label in _ALLOW_BUTTONS)
 
 
 def is_collapsed(card: dict) -> bool:
@@ -216,11 +221,26 @@ _MENU_JS = r"""/* APPROVE_MENU */(() => {
   return JSON.stringify(items);
 })()"""
 
-# First approval card with an allow action (re-queried fresh every time;
-# the DOM re-renders after each click, so no element handle is kept).
-_CARD_JS = """[...document.querySelectorAll('[data-testid="hatch-inline-approval-card"]')].find(c => [...c.querySelectorAll('button')].some(b => ['Allow','Allow for this task','Allow once','Always allow','More allow options'].includes((b.innerText||'').trim())))"""
+# A button that can approve a card: an Allow label, the "More allow
+# options" dropdown, or a "Connect" button (exact, or "Connect to ..."
+# for a named service). Boss, 2026-12-22: many approval cards offer
+# Connect instead of Allow.
+_APPROVABLE_BTN_JS = ("""(b => { const t = (b.innerText||'').trim(); """
+                      """return ['Allow','Allow for this task','Allow once','Always allow','More allow options'].includes(t) """
+                      """|| t === 'Connect' || t.startsWith('Connect '); })""")
+# Same, without the dropdown (the primary fallback must be a clickable
+# approve/connect button, not the menu opener).
+_CLICKABLE_BTN_JS = ("""(b => { const t = (b.innerText||'').trim(); """
+                     """return ['Allow','Allow for this task','Allow once','Always allow'].includes(t) """
+                     """|| t === 'Connect' || t.startsWith('Connect '); })""")
 
-_PRIMARY_JS = (_CARD_JS + """.querySelector('button[data-hatch-approval-primary-action="true"]') || [...""" + _CARD_JS + """.querySelectorAll('button')].find(b => ['Allow','Allow for this task','Allow once','Always allow'].includes((b.innerText||'').trim()))""")
+# First approval card with an allow/connect action (re-queried fresh
+# every time; the DOM re-renders after each click, so no element handle
+# is kept).
+_CARD_JS = ("[...document.querySelectorAll('[data-testid=\"hatch-inline-approval-card\"]')]"
+            ".find(c => [...c.querySelectorAll('button')].some(" + _APPROVABLE_BTN_JS + "))")
+
+_PRIMARY_JS = (_CARD_JS + """.querySelector('button[data-hatch-approval-primary-action="true"]') || [...""" + _CARD_JS + """.querySelectorAll('button')].find(""" + _CLICKABLE_BTN_JS + """)""")
 
 _REVIEW_JS = """[...document.querySelectorAll('[data-testid="hatch-inline-approval-card"] button')].find(b => (b.innerText||'').trim() === 'Review')"""
 
@@ -292,7 +312,8 @@ def click_card(page, card: dict, sleep=time.sleep):
             except Exception:  # noqa: BLE001
                 menu_items = []
     primary = next((b for b in (card.get("buttons") or [])
-                    if b in BUTTON_PRIORITY), None)
+                    if any(_label_match(b, label)
+                           for label in BUTTON_PRIORITY)), None)
     pick = pick_button(menu_items, primary)
     if not pick:
         return None

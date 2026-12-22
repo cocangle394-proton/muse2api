@@ -7,8 +7,8 @@ Covers, without a browser or network:
   https://muse.ai/thread/<uuid>; anything else (wrong host, wrong
   path, non-uuid id, and especially a chat title) is a ValueError.
 - the button priority picker: Always allow wins when the menu offers
-  it; falls back Allow -> Allow for this task -> Allow once, then the
-  primary button; Deny is never picked.
+  it; falls back Allow -> Allow for this task -> Allow once -> Connect,
+  then the primary button; Deny is never picked.
 - card classification on the real card shapes seen live 2026-12-21
   (Tailscale card, muse2api card, collapsed "A task needs review").
 - the endpoint through the real ASGI app: auth, required account_id,
@@ -173,6 +173,27 @@ class PickButtonTests(unittest.TestCase):
             approve.pick_button(["Always allow (2)"], None)["button"],
             "Always allow (2)")
 
+    def test_connect_is_picked_last(self):
+        # Boss, 2026-12-22: many cards offer Connect instead of Allow.
+        pick = approve.pick_button([], "Connect")
+        self.assertEqual(pick, {"button": "Connect", "source": "primary",
+                                "always": False})
+        self.assertEqual(
+            approve.pick_button(["Connect"], None)["button"], "Connect")
+        # Allow once still beats Connect; Allow beats it from the menu.
+        self.assertEqual(
+            approve.pick_button(["Connect", "Allow once"], None)["button"],
+            "Allow once")
+        self.assertEqual(
+            approve.pick_button(["Allow"], "Connect")["button"], "Allow")
+        # "Connect to ..." variants match by prefix.
+        pick = approve.pick_button([], "Connect to Google Drive")
+        self.assertEqual(pick["button"], "Connect to Google Drive")
+        self.assertEqual(pick["source"], "primary")
+        # Deny still never wins over Connect.
+        self.assertEqual(
+            approve.pick_button(["Deny"], "Connect")["button"], "Connect")
+
 
 # ------------------------- card classification -------------------------
 
@@ -184,6 +205,14 @@ MUSE2API_CARD = {"label": "Approval request for Shell command",
                  "text": "Allow Muse4 to access muse2api? Muse4 wants to check "
                          "which models are available on the muse2api server.",
                  "buttons": ["Allow for this task", "More allow options", "Deny"]}
+CONNECT_CARD = {"label": "Approval request for Google Drive",
+                "text": "Connect Muse to Google Drive? Muse wants to access "
+                        "your Google Drive.",
+                "buttons": ["Connect", "Deny"]}
+CONNECT_TO_CARD = {"label": "Approval request for Google Drive",
+                   "text": "Connect Muse to Google Drive? Muse wants to access "
+                           "your Google Drive.",
+                   "buttons": ["Connect to Google Drive", "Deny"]}
 COLLAPSED_CARD = {"label": None, "text": "A task needs review Review",
                   "buttons": ["Review"]}
 
@@ -192,6 +221,10 @@ class CardClassificationTests(unittest.TestCase):
     def test_real_cards_are_approvable(self):
         self.assertTrue(approve.is_approvable(TAILSCALE_CARD))
         self.assertTrue(approve.is_approvable(MUSE2API_CARD))
+
+    def test_connect_cards_are_approvable(self):
+        self.assertTrue(approve.is_approvable(CONNECT_CARD))
+        self.assertTrue(approve.is_approvable(CONNECT_TO_CARD))
 
     def test_collapsed_summary_is_not_approvable(self):
         self.assertFalse(approve.is_approvable(COLLAPSED_CARD))
