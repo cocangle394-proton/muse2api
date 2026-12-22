@@ -30,6 +30,7 @@ Admin (account-pool management UI at GET /):
   POST   /admin/accounts/{id}/close-chat  (close the manual tab; generation is unaffected)
   GET    /admin/manual-chats  (list open manual chat tabs)
   POST   /admin/approve  (auto-approve one account's pending approvals: chat first, then the home "Needs review" panel; Allow Always first)
+  POST   /admin/connections  (accept a Muse Network invite link as one account: open the invite in the account's manual tab and click Accept; Decline is never clicked)
   GET    /devtools/*  (DevTools frontend files proxied through this port, so Open chat works through a tunnel that only forwards 18610)
   WS     /devtools/page/{target_id}  (that tab's CDP websocket, token-gated)
   POST   /admin/accounts/{id}/relogin
@@ -76,6 +77,7 @@ from fastapi.responses import (FileResponse, HTMLResponse, JSONResponse,
 from pydantic import model_validator, BaseModel, Field, SecretStr, field_validator
 
 from approve import DEFAULT_SUMMON, GEN_LOCK_TIMEOUT, normalize_thread, run_auto_approve
+from connect import normalize_invite_link, run_accept_connection
 from config import CFG
 from engine import (ESSENTIAL_COOKIES, MAX_REFERENCE_IMAGE_BYTES,
                     MAX_REFERENCE_IMAGES, MAX_REFERENCE_TOTAL_BYTES,
@@ -3708,6 +3710,73 @@ async def auto_approve(req: ApproveRequest, _=Depends(auth)):
         raise
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(500, f"Auto-approve failed: {exc}") from exc
+
+
+class ConnectionsRequest(BaseModel):
+    account_id: str
+    invite_link: str
+
+
+@app.post("/admin/connections")
+async def accept_connection(req: ConnectionsRequest, _=Depends(auth)):
+    """Accept a Muse Network invite link as one account.
+
+    The admin Muse creates the invite link; this endpoint accepts it
+    on behalf of the target account, so two Muses connect without
+    Boss opening the target Muse's chat by hand.
+    1. Open the account's manual tab (its own isolated
+       BrowserContext; generation never touches it).
+    2. Navigate to the invite link (https://muse.ai/peer/accept#<token>),
+       which redirects to https://muse.ai/connections and shows the
+       pending request panel.
+    3. Wait up to ~30s for a visible, enabled "Accept" button, click
+       it with a real mouse event; if a confirmation button appears,
+       click that too (max 2 rounds). "Decline" and "Not now" are
+       never clicked.
+    4. Verify: the Accept button for the request is gone and/or the
+       page shows a connected state. Close the manual tab (only when
+       this run opened it) and return {"account_id", "account_label",
+       "invite_link", "accepted", "button", "verified", "failed",
+       "tab_reused"}. Every run is also appended to
+       data/connection-audit.jsonl (the invite link itself is never
+       logged — only a short hash fingerprint).
+
+    `account_id` is required and pinned (id, exact label, or the short
+    name before "@" in the label — same as the chat pin); a bad,
+    disabled or cookie-less account is a 400, never a silent fallback.
+    A busy account (or a busy server) is a 409 — the caller retries.
+
+    `invite_link` must be an https://muse.ai/peer/accept link with a
+    non-empty fragment token; anything else is a 400 — the endpoint
+    never navigates an authenticated account tab to an arbitrary URL.
+    An expired, already-used or already-connected link simply has no
+    Accept button: that lands in `failed` (nothing is clicked), not a
+    crash.
+    """
+    acc = _pick_account(req.account_id)
+    try:
+        invite_link = normalize_invite_link(req.invite_link)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+    def _run():
+        if not GEN_LOCK.acquire(timeout=GEN_LOCK_TIMEOUT):
+            raise HTTPException(409, "Server is busy; try again later")
+        try:
+            with _account_lease(acc["id"]) as account:
+                return run_accept_connection(engine, account,
+                                             invite_link=invite_link,
+                                             proxy=_account_proxy(account),
+                                             data_dir=CFG.data_dir)
+        finally:
+            GEN_LOCK.release()
+
+    try:
+        return await asyncio.to_thread(_run)
+    except HTTPException:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(500, f"Accepting connection failed: {exc}") from exc
 
 
 @app.post("/admin/accounts/{aid}/cookies")
