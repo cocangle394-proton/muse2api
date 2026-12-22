@@ -393,19 +393,27 @@ class FakePage:
 
 class StubEngine:
     """Minimal engine stand-in: a manual tab around the fake page, and
-    send/poll helpers that pretend the Muse answers the summon."""
+    send/poll helpers that pretend the Muse answers the summon.
 
-    def __init__(self, page):
+    Mirrors the real engine: open_manual_chat returns only a JSON-safe
+    summary (no "page" key) and the live page lives in the stored
+    record, reachable via get_manual_page."""
+
+    def __init__(self, page, reused=False):
         self.page = None
         self._page = page
+        self._reused = reused
         self.sent: list[str] = []
         self.closed: list[str] = []
 
     def open_manual_chat(self, cookies, expires=None, account_id=None,
                          proxy=None, wait_timeout=60.0):
         return {"account_id": account_id, "target_id": "target-1",
-                "ready": True, "reused": False,
-                "url": "https://muse.ai/thread/new", "page": self._page}
+                "ready": True, "reused": self._reused,
+                "url": "https://muse.ai/thread/new"}
+
+    def get_manual_page(self, account_id=None):
+        return self._page
 
     def close_manual_chat(self, account_id=None, target_id=None):
         self.closed.append(account_id)
@@ -509,6 +517,29 @@ class OrchestrationTests(unittest.TestCase):
         # The panel card was still approved afterwards.
         self.assertEqual(len(result["approved"]), 1)
         self.assertEqual(result["approved"][0]["surface"], "panel")
+
+    def test_reused_tab_is_driven_via_stored_page_and_left_open(self):
+        # Regression: the first version read rec["page"] from
+        # open_manual_chat, but the real engine returns only a JSON-safe
+        # summary (no "page" key) — the live endpoint 500'd on every
+        # call. The page must come from get_manual_page, and a reused
+        # tab (someone else's open tab) must be left open afterwards.
+        page = FakePage("panel")
+        engine = StubEngine(page, reused=True)
+        account = {"id": "acc-1", "label": "acc1",
+                   "cookies": {"hatch_sess": "s"}, "cookies_exp": {}}
+        sleep = _fake_sleep_factory()
+        with tempfile.TemporaryDirectory() as d:
+            result = approve.run_auto_approve(
+                engine, account, summon=approve.DEFAULT_SUMMON,
+                data_dir=d, timeout=300.0, sleep=sleep)
+        self.assertEqual(result["tab_reused"], True)
+        self.assertEqual(result["remaining"], 0, result)
+        self.assertEqual(result["failed"], [])
+        self.assertEqual(len(result["approved"]), 1)
+        self.assertEqual(result["approved"][0]["button"], "Always allow")
+        self.assertEqual(engine.closed, [],
+                         "a reused tab must be left open, not closed")
 
 
 if __name__ == "__main__":

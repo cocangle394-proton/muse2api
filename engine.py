@@ -692,6 +692,21 @@ class MuseEngine:
                     "created_at": rec["created_at"],
                     "url": "https://muse.ai/thread/new"}
 
+    def get_manual_page(self, account_id: str):
+        """Return the live CDP page object for an account's manual chat
+        tab, or None when there is none. `open_manual_chat` returns only
+        a JSON-safe summary (no page object), so in-process drivers such
+        as auto-approve use this to reach the tab's page."""
+        with self._manual_lock:
+            rec = self._manual_tabs.get(account_id)
+            if not rec:
+                return None
+            if not self._manual_tab_alive(rec):
+                self._dispose_manual_tab(rec)
+                del self._manual_tabs[account_id]
+                return None
+            return rec.get("page")
+
     def list_manual_chats(self) -> list[dict]:
         out = []
         for aid in list(self._manual_tabs):

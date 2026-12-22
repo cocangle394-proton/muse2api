@@ -509,7 +509,13 @@ def run_auto_approve(engine, account: dict, thread_url=None, summon=None,
                                       account.get("cookies_exp"),
                                       account_id=aid, proxy=proxy)
         tab_reused = bool(rec.get("reused"))
-        page = rec["page"]
+        # open_manual_chat returns only a JSON-safe summary — the live
+        # page object lives in the engine's stored manual-tab record.
+        # (The first version read rec["page"] and 500'd on every call.)
+        page = rec.get("page") or engine.get_manual_page(aid)
+        if page is None:
+            raise MuseGenerationError(
+                "Could not get the manual chat tab page")
         if thread_url:
             _chat_pass(engine, page, aid, label, thread_url, summon,
                        data_dir, approved, failed, deadline, sleep=sleep)
@@ -520,10 +526,14 @@ def run_auto_approve(engine, account: dict, thread_url=None, summon=None,
             failed.append({"surface": "panel", "title": "",
                            "reason": "approve timed out"})
     finally:
-        try:
-            engine.close_manual_chat(account_id=aid)
-        except Exception:  # noqa: BLE001
-            pass
+        # Only close a tab this run opened. A reused tab belongs to
+        # whoever opened it (Boss, another check) — closing it would
+        # kill their open tab.
+        if not tab_reused:
+            try:
+                engine.close_manual_chat(account_id=aid)
+            except Exception:  # noqa: BLE001
+                pass
     audit_log(data_dir, {"event": "run", "account_id": aid,
                          "account_label": label, "thread": thread_url,
                          "approved": len(approved), "remaining": remaining,
