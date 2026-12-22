@@ -2180,10 +2180,14 @@ async function loadPool(){
       const cool = (a.enabled && a.video_cooldown_left > 0)
                   ? ` <span class="badge warn" title="Video auto-cooldown until ${fmtTime(a.video_cooldown_until)} (skipped for video; image/chat unaffected)\nReason: ${esc(a.video_cooldown_reason || '')}">Cooldown ${fmtCooldownLeft(a.video_cooldown_left)}</span>`
                   : '';
+      const vidOffReason = (a.note || '').indexOf('Video disabled automatically') === 0 ? a.note : '';
+      const vid = a.video_enabled === false
+                  ? ` <span class="badge bad" title="${esc(vidOffReason || 'Video generation disabled for this account')}">Video</span>`
+                  : ` <span class="badge ok" title="Video generation enabled for this account">Video</span>`;
       return `<tr>
         <td><b>${esc(a.label)}</b><div class="mono ellip proxy-summary" title="${esc(accountRoute(a))}">${esc(accountRoute(a))}</div>${proxyStatus(a)}</td>
         <td class="mono">${esc(a.id)}</td>
-        <td>${badge}${cool}${miss}</td>
+        <td>${badge}${vid}${cool}${miss}</td>
         <td>${expiryBadge(a)}</td>
         <td>${quotaBadge(a)}</td>
         <td>${a.enabled ? '<span class="badge ok">On</span>' : '<span class="badge mute">Off</span>'}</td>
@@ -2199,6 +2203,7 @@ async function loadPool(){
           <button class="ghost mini" onclick="queryQuota('${a.id}', this)">Quota</button>
           <button class="ghost mini" onclick="openProxy('${a.id}')">Proxy</button>
           <button class="ghost mini" onclick="toggleAcc('${a.id}', ${!a.enabled})">${a.enabled ? 'Disable' : 'Enable'}</button>
+          <button class="ghost mini" onclick="toggleVideo('${a.id}', ${a.video_enabled === false})">${a.video_enabled === false ? 'Enable video' : 'Disable video'}</button>
           <button class="ghost mini" onclick="renameAcc('${a.id}','${esc(a.label)}')">Rename</button>
           <button class="ghost mini" onclick="updateCookies('${a.id}')">Update cookies</button>${a.video_cooldown_left > 0 ? `<button class="ghost mini" onclick="clearCooldown('${a.id}')">Clear cooldown</button>` : ''}
           <button class="ghost mini" onclick="openLogin('${a.id}')">Login to update</button>
@@ -2461,6 +2466,13 @@ async function toggleAcc(id, enabled){
   try{
     await api(`/admin/accounts/${id}`, {method:'PATCH', body: JSON.stringify({enabled})});
     toast(enabled ? 'Enabled' : 'Disabled', 'ok'); loadPool();
+  }catch(e){ toast('Operation failed: ' + e.message, 'bad'); }
+}
+
+async function toggleVideo(id, on){
+  try{
+    await api(`/admin/accounts/${id}`, {method:'PATCH', body: JSON.stringify({video_enabled: on})});
+    toast(on ? 'Video enabled for this account' : 'Video disabled for this account', 'ok'); loadPool();
   }catch(e){ toast('Operation failed: ' + e.message, 'bad'); }
 }
 

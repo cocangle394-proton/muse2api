@@ -318,12 +318,27 @@ class Store:
             excl = set(exclude_ids or [])
             live = [a for a in self.accounts
                     if a.get("enabled", True) and a.get("cookies")
-                    and a.get("ok") is not False and a["id"] not in excl]
+                    and a.get("ok") is not False and a["id"] not in excl
+                    and a.get("video_enabled", True)]
             if not live:
                 return None
             if any((a.get("video_cooldown_until") or 0) <= now for a in live):
                 return 0
             return min(int(a.get("video_cooldown_until") or 0) for a in live)
+
+    def has_video_enabled_account(self, exclude_ids: set[str] | None = None) -> bool:
+        """Any account that may take video at all (enabled, cookied, healthy,
+        video not disabled)? Used to tell 'every video account is disabled'
+        apart from 'every video account is cooling' in the fail-fast path."""
+        with _LOCK:
+            excl = set(exclude_ids or [])
+            return any(
+                a.get("enabled", True) and a.get("cookies")
+                and a.get("ok") is not False
+                and a.get("video_enabled", True)
+                and a["id"] not in excl
+                for a in self.accounts
+            )
 
     def has_non_cooling_video_account(self, exclude_ids: set[str] | None = None) -> bool:
         with _LOCK:
@@ -332,6 +347,7 @@ class Store:
             return any(
                 a.get("enabled", True) and a.get("cookies")
                 and a.get("ok") is not False
+                and a.get("video_enabled", True)
                 and a["id"] not in excl
                 and (a.get("video_cooldown_until") or 0) <= now
                 for a in self.accounts
@@ -349,8 +365,38 @@ class Store:
                     a["video_cooldown_reason"] = ""
                     a["video_quota_streak"] = 0
                     a["video_timeout_streak"] = 0
+                    a["video_403_streak"] = 0
                     break
             _write(self.cfg.accounts_file, self.accounts)
+
+    VIDEO_403_AUTO_DISABLE = 3  # Consecutive video HTTP 403s before video is auto-disabled.
+
+    def record_video_403(self, aid: str) -> bool:
+        """Book one consecutive video HTTP 403 against an account.
+
+        Returns True only when the streak just reached
+        VIDEO_403_AUTO_DISABLE and video was auto-disabled for the
+        account (note written, streak reset). A video success (see
+        record_video_success) or a manual re-enable resets the streak,
+        so the account always gets a fresh chance."""
+        with _LOCK:
+            now = int(time.time())
+            for a in self.accounts:
+                if a["id"] != aid:
+                    continue
+                streak = int(a.get("video_403_streak") or 0) + 1
+                if streak >= self.VIDEO_403_AUTO_DISABLE:
+                    a["video_enabled"] = False
+                    a["video_403_streak"] = 0
+                    a["note"] = ("Video disabled automatically after 3 consecutive "
+                                 "HTTP 403 responses")
+                    a["checked_at"] = now
+                    _write(self.cfg.accounts_file, self.accounts)
+                    return True
+                a["video_403_streak"] = streak
+                _write(self.cfg.accounts_file, self.accounts)
+                return False
+            return False
 
     def mark_video_cooldown(self, aid: str, reason: str, mode: str = "quota") -> int:
         with _LOCK:
@@ -482,7 +528,7 @@ class Store:
                      force_rotate: bool = False, exclude_id: str | None = None,
                      exclude_ids: set[str] | list[str] | None = None,
                      record_use: bool = True, kind: str | None = None) -> dict | None:
-        """Pick a usable account: video tasks skip accounts in 24h quota cooldown and spread load by lowest 24h completed count.
+        """Pick a usable account: video tasks skip accounts in 24h quota cooldown and accounts with video disabled, and spread load by lowest 24h completed count.
         exclude_ids: set of account IDs to exclude (e.g. accounts held by other concurrent threads or already tried and failed in this task)."""
         with _LOCK:
             now = time.time()
@@ -503,7 +549,14 @@ class Store:
                     live = [a for a in live if a["id"] != exclude_id] or live
             is_video = (kind == "video")
             if is_video:
-                ready = [a for a in live if a.get("ok") is not False and (a.get("video_cooldown_until") or 0) <= now]
+                # Video skips accounts in 24h quota cooldown AND accounts
+                # with video disabled (manual toggle or auto-disable after
+                # consecutive HTTP 403s). Chat/image picking below is
+                # unaffected — a video-disabled account still takes those.
+                ready = [a for a in live
+                         if a.get("ok") is not False
+                         and a.get("video_enabled", True)
+                         and (a.get("video_cooldown_until") or 0) <= now]
                 if not ready:
                     return None
                 candidates = ready
@@ -561,7 +614,16 @@ class Store:
             for a in self.accounts:
                 if a["id"] == aid:
                     a["ok"] = ok
-                    a["note"] = note[:300]
+                    # Keep the auto-disable reason visible while video stays
+                    # disabled: later failure notes must not hide why video
+                    # was turned off (e.g. the generic "Task error" note
+                    # written by the very failure that triggered the
+                    # auto-disable, or a retry on the same account).
+                    # Manual re-enable replaces it via update_account.
+                    if not (a.get("video_enabled", True) is False
+                            and (a.get("note") or "").startswith(
+                                "Video disabled automatically")):
+                        a["note"] = note[:300]
                     a["checked_at"] = int(time.time())
             _write(self.cfg.accounts_file, self.accounts)
 

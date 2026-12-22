@@ -249,6 +249,8 @@ class AccountPoolManager:
                     acc = self.store.get_account(account_id)
                     if not acc or not acc.get("enabled", True):
                         raise MuseAuthError(f"Specified account {account_id} does not exist or is disabled")
+                    if kind == "video" and not acc.get("video_enabled", True):
+                        raise MuseAuthError(f"Specified account {account_id} has video disabled")
                     if account_id not in self.busy_accounts:
                         self.busy_accounts.add(account_id)
                         return acc
@@ -273,6 +275,10 @@ class AccountPoolManager:
                 if not live:
                     raise MuseAuthError("No accounts available; please import cookies on the admin page first")
                 if not account_id and kind == "video" and not self.store.has_non_cooling_video_account(extra):
+                    if not self.store.has_video_enabled_account(extra):
+                        raise MuseQuotaExhaustedError(
+                            "All accounts have video disabled; re-enable video for an account on the admin page"
+                        )
                     earliest = self.store.earliest_video_cooldown(extra)
                     if earliest and earliest > int(time.time()):
                         mins = max(1, int((earliest - time.time()) / 60))
@@ -1177,6 +1183,7 @@ class AccountRequest(BaseModel):
 class AccountPatch(BaseModel):
     label: str | None = None
     enabled: bool | None = None
+    video_enabled: bool | None = None
     proxy: AccountProxy | None = None
 
 
@@ -1842,7 +1849,8 @@ def _idle_account_count(kind: str | None = None) -> int:
                if a.get("enabled", True) and a.get("cookies")
                and a.get("ok") is not False
                and a.get("id") not in busy
-               and (kind != "video" or (a.get("video_cooldown_until") or 0) <= now))
+               and (kind != "video" or ((a.get("video_cooldown_until") or 0) <= now
+                                        and a.get("video_enabled", True))))
 
 
 def _hedge_error(errors: list[BaseException]) -> BaseException:
@@ -2060,6 +2068,15 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
 
 def _record_generation_failure(cur_acc: dict, exc: Exception, kind: str = "video") -> Exception:
     """Book one failed attempt against its account and return the error to keep."""
+    if kind == "video" and re.search(r"HTTP 403\b", str(exc)):
+        # A video HTTP 403 (session check, One-Tap renewal, media call, …)
+        # means this account is video-blocked, not merely out of quota:
+        # 3 consecutive ones auto-disable video for the account so later
+        # video requests skip it instead of wasting a full generation
+        # attempt each time. Chat/image are unaffected.
+        if store.record_video_403(cur_acc["id"]):
+            log.warning("[Video auto-disable] Account %s disabled for video after "
+                        "3 consecutive HTTP 403 responses", cur_acc["id"])
     if isinstance(exc, MuseAuthError):
         store.mark(cur_acc["id"], False, str(exc))
         engine.close_current_page()
@@ -2386,6 +2403,10 @@ async def create_video(req: VideoRequest, _=Depends(auth)):
     # Only resolve when pinned: an unpinned pick here would consume a
     # rotation step for an account the worker never uses.
     pinned_id = _pick_account(req.account_id)["id"] if req.account_id else None
+    if pinned_id:
+        pinned_acc = store.get_account(pinned_id)
+        if pinned_acc is not None and not pinned_acc.get("video_enabled", True):
+            raise HTTPException(400, f"Account {req.account_id} has video disabled; re-enable video for it on the admin page or pick another account")
     task = store.create_task("video", req.prompt)
     store.update_task(task["id"], api_prompt=prompt, queue_elapsed=0.0)
 
@@ -3201,7 +3222,15 @@ def patch_account(aid: str, req: AccountPatch, _=Depends(auth)):
         existing = store.get_account(aid)
         if not existing:
             raise HTTPException(404, "Account not found")
-        changes = {"label": req.label, "enabled": req.enabled}
+        changes = {"label": req.label, "enabled": req.enabled,
+                   "video_enabled": req.video_enabled}
+        if "video_enabled" in req.model_fields_set and req.video_enabled is True:
+            # Manual re-enable gives the account a fresh chance: the
+            # consecutive-403 streak resets, and a stale auto-disable note
+            # is replaced so the row does not keep showing it as disabled.
+            changes["video_403_streak"] = 0
+            if (existing.get("note") or "").startswith("Video disabled automatically"):
+                changes["note"] = "Video re-enabled manually"
         if "proxy" in req.model_fields_set:
             if aid in ACCOUNT_POOL.busy_accounts:
                 raise HTTPException(409, "Account is running a task or check; try changing the proxy later")
