@@ -78,6 +78,8 @@ from pydantic import model_validator, BaseModel, Field, SecretStr, field_validat
 
 from approve import DEFAULT_SUMMON, GEN_LOCK_TIMEOUT, normalize_thread, run_auto_approve
 from connect import normalize_invite_link, run_accept_connection
+from custom_connectors import (normalize_service, run_attach_connector,
+                               validate_api_key)
 from config import CFG
 from engine import (ESSENTIAL_COOKIES, MAX_REFERENCE_IMAGE_BYTES,
                     MAX_REFERENCE_IMAGES, MAX_REFERENCE_TOTAL_BYTES,
@@ -3777,6 +3779,86 @@ async def accept_connection(req: ConnectionsRequest, _=Depends(auth)):
         raise
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(500, f"Accepting connection failed: {exc}") from exc
+
+
+class ConnectorsRequest(BaseModel):
+    account_id: str
+    service: str | None = None
+    api_key: str | None = None
+
+
+@app.post("/admin/connectors")
+async def attach_connector(req: ConnectorsRequest, _=Depends(auth)):
+    """Attach a Custom connector to one pool account.
+
+    The admin Muse attaches one of the Hub's Custom connectors
+    (custom.muse-hub-github / custom.muse-hub-supabase) to one account,
+    automating what Boss does by hand in that Muse's chat:
+    1. Open the account's manual tab (its own isolated
+       BrowserContext; generation never touches it).
+    2. Navigate to the service's fixed connect URL
+       (https://muse.ai/connect/api-key?service=<service>&spec=<...>).
+    3. Wait up to ~30s for a visible, enabled "Continue" button, click
+       it with a real mouse event.
+    4. Fill the API-key field with `api_key` from the request body
+       (React prototype setter first, Input.insertText fallback), then
+       click "Add"; if a "Confirm" button appears, click that too
+       (max 2 rounds). "Decline", "Cancel" and "Remove" are never
+       clicked.
+    5. Verify: the page shows a connected state (or "already
+       connected", which counts as attached). Close the manual tab
+       (only when this run opened it) and return {"account_id",
+       "account_label", "service", "connector", "attached", "button",
+       "verified", "already", "failed", "tab_reused"}. Every run is
+       also appended to data/connector-audit.jsonl — the api_key itself
+       is NEVER logged, only account_id, service, button clicked,
+       verified and failed counts.
+
+    `account_id` is required and pinned (id, exact label, or the short
+    name before "@" in the label — same as the chat pin); a bad,
+    disabled or cookie-less account is a 400, never a silent fallback.
+    A busy account (or a busy server) is a 409 — the caller retries.
+
+    `service` accepts "github" / "supabase" or the full connector name
+    ("custom.muse-hub-github" / "custom.muse-hub-supabase"); anything
+    else is a 400. `api_key` is required and non-empty; a missing or
+    empty key is a 400. The key lives in memory only for the duration
+    of the run: it is passed to the page via CDP, never written to a
+    file, a log or the response.
+
+    NOTE: the live connect page has never been driven (2026-12-24) —
+    the Continue label, the API-key field selector, the Add label and
+    the connected-state sign are Boss's description plus fallbacks.
+    Pilot on acc8 (Muse6) before attaching to any other account.
+    """
+    acc = _pick_account(req.account_id)
+    try:
+        service = normalize_service(req.service)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    try:
+        api_key = validate_api_key(req.api_key)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+    def _run():
+        if not GEN_LOCK.acquire(timeout=GEN_LOCK_TIMEOUT):
+            raise HTTPException(409, "Server is busy; try again later")
+        try:
+            with _account_lease(acc["id"]) as account:
+                return run_attach_connector(engine, account,
+                                            service=service, api_key=api_key,
+                                            proxy=_account_proxy(account),
+                                            data_dir=CFG.data_dir)
+        finally:
+            GEN_LOCK.release()
+
+    try:
+        return await asyncio.to_thread(_run)
+    except HTTPException:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(500, f"Attaching connector failed: {exc}") from exc
 
 
 @app.post("/admin/accounts/{aid}/cookies")
